@@ -8,13 +8,17 @@ zh-cn / zh-tw вместо zh, no вместо nn/nb и т.д.
 текстах она заметно ниже, а не «уверенно неверная»), поэтому для неё свои пороги
 (LANG_FT_CONFIDENCE / LANG_FT_LOW_CONF_MIN в collector.py).
 """
+import logging
 import os
-import re
 
 from fast_langdetect import detect as _ft_detect
 
+# библиотека пишет INFO на каждый текст длиннее лимита — это лишний лог и CPU на горячем пути
+logging.getLogger("fast_langdetect").setLevel(logging.WARNING)
+
 MAX_CHARS = max(50, int(os.getenv("LANG_FT_MAX_CHARS", "1000")))
-_WS = re.compile(r"\s+")
+# fast-langdetect по умолчанию режет вход до 80 символов; режем сами, результат тот же, лог-строки нет
+FT_INPUT_CHARS = max(20, int(os.getenv("LANG_FT_INPUT_CHARS", "80")))
 
 # fastText -> коды, которые использует collector (схема langdetect)
 _CODE_MAP = {"nn": "no", "nb": "no", "iw": "he", "fil": "tl", "jw": "jv"}
@@ -37,10 +41,10 @@ def _zh_variant(text: str) -> str:
 
 
 def detect(text: str) -> tuple[str | None, float]:
-    t = _WS.sub(" ", text[:MAX_CHARS]).strip()
+    t = " ".join(text[:MAX_CHARS].split())
     if not t:
         return None, 0.0
-    res = _ft_detect(t, model="lite", k=1)
+    res = _ft_detect(t[:FT_INPUT_CHARS], model="lite", k=1)
     if isinstance(res, list):
         if not res:
             return None, 0.0
