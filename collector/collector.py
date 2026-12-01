@@ -1,12 +1,15 @@
 import asyncio
+import gc
 import hashlib
+import json
 import logging
 import os
 import re
 import sys
 import time
-from collections import Counter, OrderedDict, deque
+from collections import Counter, deque
 from datetime import datetime, timezone
+from itertools import islice
 from urllib.parse import urljoin
 
 import aiohttp
@@ -17,7 +20,16 @@ from langdetect import detector_factory as _ldf
 
 DetectorFactory.seed = 0
 LANGDETECT_TRIALS = max(1, int(os.getenv("LANGDETECT_TRIALS", "7")))
-_ldf.init_factory()
+_ld_loaded = False
+
+
+def _ld_ready() -> None:
+    """Профили langdetect занимают ~64 МБ RSS: грузим только когда детектор реально нужен."""
+    global _ld_loaded
+    if not _ld_loaded:
+        _ldf.init_factory()
+        _ld_loaded = True
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,6 +37,8 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger(__name__)
+# fast-langdetect пишет INFO-строку на каждый текст длиннее 80 символов, aiohttp.access — на каждый запрос
+logging.getLogger("fast_langdetect").setLevel(logging.WARNING)
 
 UPIPE_URL           = os.getenv("UPIPE_URL", "http://127.0.0.1:5981/")
 COLLECTOR_PORT      = int(os.getenv("COLLECTOR_PORT", "9000"))
@@ -127,7 +141,8 @@ _WORD_RE = re.compile(r"[a-z']+")
 _STRIP_RE = re.compile(r"https?://\S+|@\w+|#\w+")
 _LINKS_TAIL_RE = re.compile(r"(?:\s+--https?://\S+)+\s*$")
 
-_seen_ids: OrderedDict = OrderedDict()
+_seen_ids: set = set()          # хеши external_id (int вместо строк: в разы меньше памяти)
+_seen_order: deque = deque()    # порядок вставки для вытеснения самых старых
 _DEDUP_MAX_SIZE = 100_000
 _started = time.time()
 
@@ -149,8 +164,36 @@ _gpu_down_until = 0.0
 
 _url_pending: deque = deque()
 _url_evt: asyncio.Event | None = None
-_known_dups: OrderedDict = OrderedDict()
-_sent_urls: OrderedDict = OrderedDict()
+
+
+class _HashLRU:
+    """url -> timestamp, ключ — hash(url) (int), вытеснение пачкой по 10% самых старых."""
+    __slots__ = ("d",)
+
+    def __init__(self):
+        self.d: dict = {}
+
+    def get(self, key, default=None):
+        return self.d.get(hash(key), default)
+
+    def __contains__(self, key) -> bool:
+        return hash(key) in self.d
+
+    def __len__(self) -> int:
+        return len(self.d)
+
+    def add(self, key, value, limit: int) -> None:
+        d = self.d
+        h = hash(key)
+        d.pop(h, None)      # перевставка = «самый свежий»
+        d[h] = value
+        if len(d) > limit:
+            for k in list(islice(d, max(1, limit // 10))):
+                del d[k]
+
+
+_known_dups = _HashLRU()
+_sent_urls = _HashLRU()
 _url_dom: dict = {}
 _url_stats = {
     "queued": 0, "checked": 0, "duplicates": 0, "requests": 0, "errors": 0, "format_errors": 0,
@@ -191,6 +234,8 @@ def _norm_lang(lang: str) -> str:
 
 
 def _split_links(content: str) -> tuple[str, str]:
+    if "--http" not in content:     # быстрый путь: regex без этого литерала не совпадёт
+        return content, ""
     m = _LINKS_TAIL_RE.search(content)
     if not m:
         return content, ""
@@ -291,10 +336,12 @@ def _parse_created_at(created_at_str: str) -> datetime | None:
 
 
 def _fmt_created_at(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    return (f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+            f".{dt.microsecond // 1000:03d}Z")
 
 
 def _detect_lang_ld(content: str) -> tuple[str | None, float]:
+    _ld_ready()
     try:
         d = _ldf._factory.create()
         d.n_trial = LANGDETECT_TRIALS
@@ -316,14 +363,19 @@ _MENTION_RE = re.compile(r"@[\w.]+")
 _SPACES_RE = re.compile(r"\s+")
 
 
+_CLEAN_TRIGGER_RE = re.compile(r"[\u2039<@#]|://|www\.", re.I)
+
+
 def _clean_for_lang(content: str) -> str:
+    if _CLEAN_TRIGGER_RE.search(content) is None:   # нечего вырезать: один проход вместо пяти
+        return " ".join(content.split())
     t = _MEDIA_RE.sub(" ", content)
     t = t.replace("\u2039\u2039media\u203a\u203a", " ").replace("\u2039\u2039/media\u203a\u203a", " ")
     t = _TAG_RE.sub(" ", t)
     t = _URL_RE.sub(" ", t)
     t = _MENTION_RE.sub(" ", t)
     t = t.replace("#", " ")
-    return _SPACES_RE.sub(" ", t).strip()
+    return " ".join(t.split())
 
 
 def _is_link_only(content: str) -> bool:
@@ -653,11 +705,8 @@ def _url_in_scope(domain: str) -> bool:
     return any(d == x or d.endswith("." + x) for x in URL_DEDUP_DOMAINS)
 
 
-def _lru_add(od: OrderedDict, key, value, limit: int):
-    od[key] = value
-    od.move_to_end(key)
-    while len(od) > limit:
-        od.popitem(last=False)
+def _lru_add(od: _HashLRU, key, value, limit: int):
+    od.add(key, value, limit)
 
 
 def _parse_dups(data):
@@ -843,14 +892,15 @@ async def _process_item(item) -> str:
 
     ext_id = item.get("external_id", "")
     if ext_id:
-        if ext_id in _seen_ids:
+        h = hash(ext_id)
+        if h in _seen_ids:
             _stats["filtered_dup"] += 1
             return "duplicate"
-        _seen_ids[ext_id] = True
-        _seen_ids.move_to_end(ext_id)
-        if len(_seen_ids) > _DEDUP_MAX_SIZE:
-            for _ in range(_DEDUP_MAX_SIZE // 2):
-                _seen_ids.popitem(last=False)
+        _seen_ids.add(h)
+        _seen_order.append(h)
+        if len(_seen_order) > _DEDUP_MAX_SIZE:
+            for _ in range(_DEDUP_MAX_SIZE // 10):
+                _seen_ids.discard(_seen_order.popleft())
 
     url = item.get("url")
     if URL_LOCAL_DEDUP and isinstance(url, str) and url:
@@ -948,21 +998,50 @@ async def _process_item(item) -> str:
     return "dropped"
 
 
+_STATUS_BODIES: dict = {}
+
+
+def _status_response(status: str) -> web.Response:
+    """Ответ {"message": status} — байты кэшируются (статусов конечное число)."""
+    body = _STATUS_BODIES.get(status)
+    if body is None:
+        body = _STATUS_BODIES[status] = json.dumps({"message": status}).encode("utf-8")
+    return web.Response(body=body, content_type="application/json", charset="utf-8")
+
+
+BATCH_CONCURRENCY = max(1, int(os.getenv("BATCH_CONCURRENCY", "128")))
+
+
+async def _process_many(items: list) -> list:
+    """Обработка пачки ограниченным числом воркеров вместо gather на весь массив."""
+    if len(items) <= BATCH_CONCURRENCY:
+        return await asyncio.gather(*(_process_item(i) for i in items))
+    it = iter(items)
+    out: list = []
+
+    async def worker():
+        for item in it:
+            out.append(await _process_item(item))
+
+    await asyncio.gather(*(worker() for _ in range(BATCH_CONCURRENCY)))
+    return out
+
+
 async def handle_store_item(request: web.Request) -> web.Response:
     try:
-        item = await request.json()
+        item = orjson.loads(await request.read())
     except Exception as e:
         return web.json_response({"error": f"Invalid JSON: {e}"}, status=400)
 
     status = await _process_item(item)
     if status == "invalid_item":
         return web.json_response({"error": "expected JSON object with string 'content'"}, status=400)
-    return web.json_response({"message": "OK" if status == "dropped" else status}, status=200)
+    return _status_response("OK" if status == "dropped" else status)
 
 
 async def handle_store_items(request: web.Request) -> web.Response:
     try:
-        data = await request.json()
+        data = orjson.loads(await request.read())
     except Exception as e:
         return web.json_response({"error": f"Invalid JSON: {e}"}, status=400)
 
@@ -971,7 +1050,7 @@ async def handle_store_items(request: web.Request) -> web.Response:
     if not isinstance(data, list):
         return web.json_response({"error": "expected JSON array or {\"items\": [...]}"}, status=400)
 
-    statuses = await asyncio.gather(*(_process_item(i) for i in data))
+    statuses = await _process_many(data)
     return web.json_response({
         "message": "OK",
         "count": len(data),
@@ -1001,10 +1080,12 @@ async def cors_middleware(request: web.Request, handler):
 
 async def on_startup(app: web.Application):
     global _session
-    connector = aiohttp.TCPConnector(limit=20, keepalive_timeout=60)
+    connector = aiohttp.TCPConnector(limit=20, keepalive_timeout=60, ttl_dns_cache=300)
     _session = aiohttp.ClientSession(connector=connector)
     if TRANSLATE:
         app["poller"] = asyncio.create_task(_poll_translator())
+    if LANG_BACKEND != "fasttext":
+        _ld_ready()     # прогрев на старте, чтобы первый запрос не ждал загрузки профилей
     global _url_evt
     _url_evt = asyncio.Event()
     if URL_DEDUP_MODE in ("shadow", "enforce"):
@@ -1023,6 +1104,8 @@ async def on_startup(app: web.Application):
     log.info(f"   Детектор языка: {LANG_BACKEND} (порог уверенности {CONF_EFF})")
     log.info(f"   Не-{LANG_FILTER} без перевода → {FOREIGN_FORWARD_URL or 'выключено'}")
     log.info(f"   Макс. возраст твита: {MAX_OLDNESS_SECONDS}с ({MAX_OLDNESS_SECONDS/3600:.1f}ч)")
+    gc.collect()
+    gc.freeze()     # всё, что создано при старте (модели, профили), больше не сканируется сборщиком
 
 
 async def on_shutdown(app: web.Application):
@@ -1046,4 +1129,14 @@ app.on_startup.append(on_startup)
 app.on_shutdown.append(on_shutdown)
 
 if __name__ == "__main__":
-    web.run_app(app, host="0.0.0.0", port=COLLECTOR_PORT, print=None)
+    _loop = None
+    if os.getenv("UVLOOP", "true").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            import uvloop
+            _loop = uvloop.new_event_loop()     # uvloop.install() на Python 3.12 помечен устаревшим
+        except ImportError:
+            pass
+    gc.set_threshold(int(os.getenv("GC_GEN0", "20000")), 20, 20)
+    _access = os.getenv("ACCESS_LOG", "false").strip().lower() in ("1", "true", "yes", "on")
+    web.run_app(app, host="0.0.0.0", port=COLLECTOR_PORT, print=None, loop=_loop,
+                access_log=logging.getLogger("aiohttp.access") if _access else None)
