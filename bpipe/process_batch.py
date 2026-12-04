@@ -1,4 +1,5 @@
 import logging
+import os
 from importlib import metadata
 from datetime import datetime, timezone
 import cupy as cp
@@ -42,6 +43,24 @@ except (ImportError, AttributeError):
 
 from tag import tag
 from collections import Counter
+
+# Версия клиента не меняется за время жизни процесса: metadata.version() читает диск (~0.6 мс на вызов),
+# поэтому считаем один раз, а не на каждый элемент.
+_CLIENT_VERSION = CollectionClientVersion(f"exorde:v.{metadata.version('exorde_data')}")
+_COLLECTION_MODULE = CollectionModule("micro")
+
+# Округление эмбеддинга сокращает JSON вдвое (8 КБ -> 4 КБ на элемент). 0 = выключено (как раньше).
+# Меньше 6 знаков не допускается: ниже уже заметно искажает вектор.
+EMBEDDING_DECIMALS = int(os.getenv("EMBEDDING_DECIMALS", "0"))
+if EMBEDDING_DECIMALS > 0:
+    EMBEDDING_DECIMALS = max(6, EMBEDDING_DECIMALS)
+
+
+def _compact_embedding(e):
+    if EMBEDDING_DECIMALS <= 0:
+        return e
+    return Embedding(np.round(np.asarray(e, dtype=np.float64), EMBEDDING_DECIMALS).tolist())
+
 
 def clear_cupy_memory():
     try:
@@ -446,7 +465,7 @@ def process_batch(
             top_keywords=processed.top_keywords,
             language_score=analysis.language_score,
             sentiment=analysis.sentiment,
-            embedding=analysis.embedding,
+            embedding=_compact_embedding(analysis.embedding),
             source_type=get_source_type(prot_item),
             emotion=analysis.emotion,
         )
@@ -471,10 +490,8 @@ def process_batch(
         completed: ProcessedItem = ProcessedItem(
             item=prot_item,
             analysis=_analysis,
-            collection_client_version=CollectionClientVersion(
-                f"exorde:v.{metadata.version('exorde_data')}"
-            ),
-            collection_module=CollectionModule("micro"),
+            collection_client_version=_CLIENT_VERSION,
+            collection_module=_COLLECTION_MODULE,
             collected_at=CollectedAt(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"),
         )
         if not complete_processes.get(id, {}):

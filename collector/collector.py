@@ -131,12 +131,19 @@ URL_DEDUP_DOMAINS   = [d.strip().lower() for d in os.getenv("URL_DEDUP_DOMAINS",
 
 # --- NSFW и закрытые сообщества: собирать нельзя (hard rule Exorde, за нарушение — бан) ---
 # 1) парсер может прислать флаг over_18/nsfw — такой элемент отбрасывается сразу (почти бесплатно);
-# 2) reddit.com: у комментариев флага нет, поэтому статус сабреддита берётся из about.json и кэшируется по сабреддиту
-#    (один запрос на новый сабреддит, не на каждый элемент). Если статус узнать не удалось —
-#    NSFW_UNKNOWN_ACTION: pass (пропустить, счётчик nsfw_unknown в /stats) | drop (отбросить).
+# 2) reddit.com — режим NSFW_REDDIT_MODE:
+#      check — (по умолчанию) collector сам проверяет: у комментариев флага нет, поэтому статус сабреддита берётся
+#              из about.json и кэшируется (один запрос на новый сабреддит, не на каждый элемент);
+#      skip  — collector Reddit не проверяет (NSFW должны отсекать сами парсеры). Флаг over_18, если парсер
+#              его всё же прислал, по-прежнему учитывается — это бесплатно.
+#    Если в режиме check статус узнать не удалось — NSFW_UNKNOWN_ACTION: pass (пропустить, счётчик
+#    nsfw_unknown в /health) | drop (отбросить).
 _TRUE = ("1", "true", "yes", "on")
 NSFW_FILTER         = os.getenv("NSFW_FILTER", "true").lower() in _TRUE
-NSFW_SUB_LOOKUP     = os.getenv("NSFW_SUB_LOOKUP", "true").lower() in _TRUE
+NSFW_REDDIT_MODE    = os.getenv("NSFW_REDDIT_MODE", "check").strip().lower()
+if NSFW_REDDIT_MODE not in ("check", "skip"):
+    logging.getLogger(__name__).warning(f"NSFW_REDDIT_MODE={NSFW_REDDIT_MODE!r} неизвестен, использую check")
+    NSFW_REDDIT_MODE = "check"
 NSFW_UNKNOWN_ACTION = os.getenv("NSFW_UNKNOWN_ACTION", "pass").strip().lower()
 NSFW_ABOUT_URL      = os.getenv("NSFW_ABOUT_URL", "https://www.reddit.com/r/{sub}/about.json")
 NSFW_PROXY          = os.getenv("NSFW_PROXY", "").strip() or URL_DEDUP_PROXY
@@ -1016,7 +1023,7 @@ async def _process_item(item) -> str:
     if len(content) < MIN_TEXT_LEN:
         return "skipped_short"
 
-    if NSFW_FILTER and NSFW_SUB_LOOKUP and domain in ("reddit.com", "www.reddit.com"):
+    if NSFW_FILTER and NSFW_REDDIT_MODE == "check" and domain in ("reddit.com", "www.reddit.com"):
         _m = _REDDIT_SUB_RE.match(url) if isinstance(url, str) else None
         if _m:
             _st = await _nsfw_state(_m.group(1).lower())
@@ -1220,7 +1227,7 @@ async def on_startup(app: web.Application):
     log.info(f"   Детектор языка: {LANG_BACKEND} (порог уверенности {CONF_EFF})")
     log.info(f"   Не-{LANG_FILTER} без перевода → {FOREIGN_FORWARD_URL or 'выключено'}")
     log.info(f"   Макс. возраст твита: {MAX_OLDNESS_SECONDS}с ({MAX_OLDNESS_SECONDS/3600:.1f}ч)")
-    log.info(f"   NSFW: filter={NSFW_FILTER} sub_lookup={NSFW_SUB_LOOKUP} unknown={NSFW_UNKNOWN_ACTION} proxy={NSFW_PROXY or '-'}")
+    log.info(f"   NSFW: filter={NSFW_FILTER} reddit={NSFW_REDDIT_MODE} unknown={NSFW_UNKNOWN_ACTION} proxy={NSFW_PROXY or '-'}")
     gc.collect()
     gc.freeze()     # всё, что создано при старте (модели, профили), больше не сканируется сборщиком
 
