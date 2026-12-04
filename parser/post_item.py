@@ -39,7 +39,14 @@ def extract_links(c: dict) -> list[str]:
     return urls
 
 
+NSFW_KEYS = ("over_18", "over18", "link_over_18")
+
+
 def build_item(c: dict) -> dict | None:
+    # Гайд Exorde (hard rule): NSFW собирать нельзя. У постов есть over_18; у комментариев флага обычно нет —
+    # их сабреддит проверяет collector (NSFW_SUB_LOOKUP), а если ваш парсер знает флаг, он отсекается здесь.
+    if any(c.get(k) for k in NSFW_KEYS):
+        return None
     is_post = c.get("name", "").startswith("t3_") or "title" in c and "body" not in c
     author = c.get("author") or ""
     title = c.get("title") or ""

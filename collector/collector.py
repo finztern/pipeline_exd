@@ -129,6 +129,23 @@ URL_DEDUP_CACHE_MAX = int(os.getenv("URL_DEDUP_CACHE_MAX", "200000"))
 URL_LOCAL_DEDUP     = os.getenv("URL_LOCAL_DEDUP", "true").lower() == "true"
 URL_DEDUP_DOMAINS   = [d.strip().lower() for d in os.getenv("URL_DEDUP_DOMAINS", "").split(",") if d.strip()]
 
+# --- NSFW и закрытые сообщества: собирать нельзя (hard rule Exorde, за нарушение — бан) ---
+# 1) парсер может прислать флаг over_18/nsfw — такой элемент отбрасывается сразу (почти бесплатно);
+# 2) reddit.com: у комментариев флага нет, поэтому статус сабреддита берётся из about.json и кэшируется по сабреддиту
+#    (один запрос на новый сабреддит, не на каждый элемент). Если статус узнать не удалось —
+#    NSFW_UNKNOWN_ACTION: pass (пропустить, счётчик nsfw_unknown в /stats) | drop (отбросить).
+_TRUE = ("1", "true", "yes", "on")
+NSFW_FILTER         = os.getenv("NSFW_FILTER", "true").lower() in _TRUE
+NSFW_SUB_LOOKUP     = os.getenv("NSFW_SUB_LOOKUP", "true").lower() in _TRUE
+NSFW_UNKNOWN_ACTION = os.getenv("NSFW_UNKNOWN_ACTION", "pass").strip().lower()
+NSFW_ABOUT_URL      = os.getenv("NSFW_ABOUT_URL", "https://www.reddit.com/r/{sub}/about.json")
+NSFW_PROXY          = os.getenv("NSFW_PROXY", "").strip() or URL_DEDUP_PROXY
+NSFW_CACHE_TTL      = float(os.getenv("NSFW_CACHE_TTL_SECONDS", "86400"))
+NSFW_UNKNOWN_TTL    = float(os.getenv("NSFW_UNKNOWN_TTL_SECONDS", "120"))
+NSFW_TIMEOUT        = float(os.getenv("NSFW_LOOKUP_TIMEOUT_SECONDS", "3"))
+NSFW_CONCURRENCY    = max(1, int(os.getenv("NSFW_LOOKUP_CONCURRENCY", "4")))
+NSFW_CACHE_MAX      = max(1000, int(os.getenv("NSFW_CACHE_MAX", "50000")))
+
 LANG_ALIASES = {"zh-cn": "zh", "zh-tw": "zt", "no": "nb"}
 
 # Слова, не пересекающиеся с de/nl/af/da/no/sv/romance — langdetect часто принимает короткий en за cy/af/so/tl/nl и т.п.
@@ -151,6 +168,7 @@ _stats = {
     "foreign_sent": 0, "to_translate": 0, "truncated": 0, "errors": 0, "dropped": 0,
     "to_gpu": 0, "gpu_failed": 0, "filtered_time": 0, "rescued_en": 0, "filtered_url_dup": 0, "filtered_url_local": 0,
     "low_conf_routed": 0, "lang_neutral": 0,
+    "filtered_nsfw": 0, "nsfw_unknown": 0, "nsfw_lookups": 0, "nsfw_lookup_errors": 0,
 }
 _dom_buckets: deque = deque()
 _dom_totals = {"r": Counter(), "f": Counter()}
@@ -336,8 +354,8 @@ def _parse_created_at(created_at_str: str) -> datetime | None:
 
 
 def _fmt_created_at(dt: datetime) -> str:
-    return (f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
-            f".{dt.microsecond // 1000:03d}Z")
+    # формат эталонных примеров гайда Exorde: ISO 8601 UTC с Z, без долей секунды
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z"
 
 
 def _detect_lang_ld(content: str) -> tuple[str | None, float]:
@@ -854,6 +872,86 @@ def _url_dedup_snapshot() -> dict:
     }
 
 
+_NSFW_FLAGS = ("over_18", "over18", "nsfw", "is_nsfw", "link_over_18")
+_REDDIT_SUB_RE = re.compile(r"^https?://(?:[a-z0-9-]+\.)?reddit\.com/r/([A-Za-z0-9_]{2,40})(?:/|$)", re.I)
+_NSFW_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+_nsfw_cache: dict = {}      # sub -> (state, expires_monotonic); state: True = исключить, False = можно, None = неизвестно
+_nsfw_inflight: dict = {}   # sub -> future: одновременные элементы одного сабреддита ждут один запрос
+_nsfw_sem: asyncio.Semaphore | None = None
+_nsfw_pause_until = 0.0     # пауза всех запросов после 429
+
+
+async def _nsfw_fetch(sub: str):
+    """True = NSFW/закрытое сообщество, False = обычное, None = определить не удалось."""
+    global _nsfw_sem, _nsfw_pause_until
+    if _nsfw_sem is None:
+        _nsfw_sem = asyncio.Semaphore(NSFW_CONCURRENCY)
+    async with _nsfw_sem:
+        try:
+            async with _session.get(
+                NSFW_ABOUT_URL.format(sub=sub),
+                headers={"User-Agent": _NSFW_UA, "Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=NSFW_TIMEOUT),
+                proxy=NSFW_PROXY or None,
+                allow_redirects=False,
+            ) as resp:
+                status = resp.status
+                body = await resp.read()
+                retry_after = resp.headers.get("Retry-After")
+        except Exception:
+            _stats["nsfw_lookup_errors"] += 1
+            return None
+    if status == 200:
+        try:
+            d = orjson.loads(body).get("data") or {}
+        except Exception:
+            return None
+        if d.get("over18") or d.get("over_18") or d.get("quarantine") or d.get("subreddit_type") in ("private", "employees_only"):
+            return True
+        return False if ("over18" in d or "over_18" in d) else None
+    if status in (403, 404):
+        low = body[:300].lower()
+        if b"private" in low or b"quarantin" in low or b"gated" in low or b"banned" in low:
+            return True         # закрытые/карантинные сообщества тоже запрещены (hard rule 1)
+        return None
+    if status == 429:
+        try:
+            pause = min(300.0, float(retry_after)) if retry_after else 30.0
+        except ValueError:
+            pause = 30.0
+        _nsfw_pause_until = time.monotonic() + pause
+    _stats["nsfw_lookup_errors"] += 1
+    return None
+
+
+async def _nsfw_state(sub: str):
+    now = time.monotonic()
+    hit = _nsfw_cache.get(sub)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    if now < _nsfw_pause_until:
+        return None
+    fut = _nsfw_inflight.get(sub)
+    if fut is not None:
+        return await fut
+    fut = asyncio.get_running_loop().create_future()
+    _nsfw_inflight[sub] = fut
+    res = None
+    try:
+        _stats["nsfw_lookups"] += 1
+        res = await _nsfw_fetch(sub)
+    except Exception:
+        res = None
+    finally:
+        _nsfw_inflight.pop(sub, None)
+        if len(_nsfw_cache) >= NSFW_CACHE_MAX:
+            _nsfw_cache.clear()
+        _nsfw_cache[sub] = (res, now + (NSFW_CACHE_TTL if res is not None else NSFW_UNKNOWN_TTL))
+        if not fut.done():
+            fut.set_result(res)
+    return res
+
+
 async def _process_item(item) -> str:
     if not isinstance(item, dict) or not isinstance(item.get("content", ""), str):
         return "invalid_item"
@@ -862,6 +960,12 @@ async def _process_item(item) -> str:
     content = item.get("content", "")
     domain = item.get("domain", "")
     _dom_record(domain, "r")
+
+    if NSFW_FILTER:
+        for _k in _NSFW_FLAGS:
+            if item.get(_k):
+                _stats["filtered_nsfw"] += 1
+                return "filtered_nsfw"
 
     raw_item = dict(item)
     item["author"] = _hash_author(item.get("author", ""))
@@ -887,7 +991,7 @@ async def _process_item(item) -> str:
         if _stats["filtered_time"] % 20 == 1:
             log.warning(f"⚠️ created_at в будущем на {-age_seconds:.0f}с, item отброшен: {created_at_str!r} (domain={domain})")
         return "filtered_future"
-    # exorde_data принимает только ...SS(.fff)Z; threads.net шлёт +00:00
+    # exorde_data принимает ...SSZ[.fff]; threads.net шлёт +00:00
     item["created_at"] = _fmt_created_at(tweet_dt)
 
     ext_id = item.get("external_id", "")
@@ -911,6 +1015,18 @@ async def _process_item(item) -> str:
 
     if len(content) < MIN_TEXT_LEN:
         return "skipped_short"
+
+    if NSFW_FILTER and NSFW_SUB_LOOKUP and domain in ("reddit.com", "www.reddit.com"):
+        _m = _REDDIT_SUB_RE.match(url) if isinstance(url, str) else None
+        if _m:
+            _st = await _nsfw_state(_m.group(1).lower())
+            if _st:
+                _stats["filtered_nsfw"] += 1
+                return "filtered_nsfw"
+            if _st is None:
+                _stats["nsfw_unknown"] += 1
+                if NSFW_UNKNOWN_ACTION == "drop":
+                    return "nsfw_unknown"
 
     gpu_route = False
     if LANG_FILTER:
@@ -1104,6 +1220,7 @@ async def on_startup(app: web.Application):
     log.info(f"   Детектор языка: {LANG_BACKEND} (порог уверенности {CONF_EFF})")
     log.info(f"   Не-{LANG_FILTER} без перевода → {FOREIGN_FORWARD_URL or 'выключено'}")
     log.info(f"   Макс. возраст твита: {MAX_OLDNESS_SECONDS}с ({MAX_OLDNESS_SECONDS/3600:.1f}ч)")
+    log.info(f"   NSFW: filter={NSFW_FILTER} sub_lookup={NSFW_SUB_LOOKUP} unknown={NSFW_UNKNOWN_ACTION} proxy={NSFW_PROXY or '-'}")
     gc.collect()
     gc.freeze()     # всё, что создано при старте (модели, профили), больше не сканируется сборщиком
 

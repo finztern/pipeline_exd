@@ -335,7 +335,9 @@ def tag(documents: list[str], lab_configuration):
 
         except Exception as e:
             logging.error(f"Error processing document {idx}: {e}")
-            _out.append(create_fallback_analysis())
+            # Гайд Exorde: никаких заглушек вместо анализа (нулевой эмбеддинг, «нейтральные» эмоции).
+            # None -> process_batch отбрасывает элемент.
+            _out.append(None)
 
     lap("build")
     soft_clear_gpu_cache()

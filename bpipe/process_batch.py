@@ -259,13 +259,15 @@ def merge_chunks(chunks: list[ProcessedItem]) -> ProcessedItem:
                         closest_idx = np.argmin(distances)
                         closest_embedding = Embedding(list(embedding_list[closest_idx].astype(float)))
                 else:
-                    closest_embedding = Embedding([0.0] * 384)
+                    raise ValueError("no embeddings to aggregate")
 
                 clear_cupy_memory()
 
-            except (cp.cuda.memory.OutOfMemoryError, RuntimeError, Exception):
-                logging.warning("Error in embedding aggregation, using default")
-                closest_embedding = Embedding([0.0] * 384)
+            except Exception:
+                # Нулевой эмбеддинг сервер отклоняет, а подставлять выдуманные значения нельзя:
+                # пробрасываем ошибку — внешний except вернёт None, и элемент будет отброшен.
+                logging.warning("Error in embedding aggregation, item dropped")
+                raise
 
             _merged_analysis = ProtocolAnalysis(
                 classification=category_aggregated,
@@ -402,7 +404,13 @@ def process_batch(
         tag_span.set_status(StatusCode.OK)
 
     complete_processes: dict[int, list[ProcessedItem]] = {}
+    failed_ids: set = set()
+    dropped_no_analysis = 0
     for (id, processed), analysis in zip(batch, analysis_results):
+        if analysis is None:
+            dropped_no_analysis += 1
+            failed_ids.add(id)          # сбой на любом куске длинного текста = отбрасываем элемент целиком
+            continue
         prot_item: ProtocolItem = ProtocolItem(
             raw_content=Content(processed.item.content),
             translated_content=Content(processed.translation.translation),
@@ -472,6 +480,10 @@ def process_batch(
         if not complete_processes.get(id, {}):
             complete_processes[id] = []
         complete_processes[id].append(completed)
+    if dropped_no_analysis:
+        for _fid in failed_ids:
+            complete_processes.pop(_fid, None)
+        logging.warning(f"[BATCH] отброшено элементов без анализа (ошибка тегирования): {len(failed_ids)}")
     aggregated = []
     with tracer.start_as_current_span("merge_chunks") as merge_chunks_span:
         for __key__, values in complete_processes.items():

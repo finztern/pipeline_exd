@@ -1,12 +1,16 @@
 import asyncio
-import json
 import logging
+import math
 import os
+import random
+import re
 import sys
 import time
 from collections import Counter, deque
+from datetime import datetime
 from typing import Optional
 
+import orjson
 from aiohttp import web, ClientTimeout
 
 from route_manager import RouteManager, multipart_file, is_mangled
@@ -22,10 +26,19 @@ TRANSACTIONEER_PORT = int(os.getenv("TRANSACTIONEER_PORT", "8002"))
 UPLOAD_API_URL      = os.getenv("UPLOAD_API_URL", "http://upload.exorde.network/v1/upload")
 MAIN_ADDRESS        = os.getenv("MAIN_ADDRESS", "")
 UPLOAD_API_TIMEOUT  = int(os.getenv("UPLOAD_API_TIMEOUT", "120"))
-MAX_RETRIES         = int(os.getenv("UPLOAD_MAX_RETRIES", "3"))
+MAX_RETRIES         = max(1, int(os.getenv("UPLOAD_MAX_RETRIES", "3")))
 UPLOAD_CONCURRENCY  = max(1, int(os.getenv("UPLOAD_CONCURRENCY", "6")))
+# Гайд Exorde: в одной загрузке 1..100 элементов («Too many items» -> 400). Больший вход режем на части.
+UPLOAD_MAX_ITEMS    = max(1, int(os.getenv("UPLOAD_MAX_ITEMS", "100")))
+# Локальная валидация перед отправкой: невалидный элемент не должен ронять весь батч.
+VALIDATE            = os.getenv("VALIDATE", "true").lower() in ("1", "true", "yes", "on")
+# Окно свежести created_at; 0 = не проверять (бэкфилл, когда его явно запросил Exorde Labs).
+VALIDATE_MAX_AGE    = max(0, int(os.getenv("VALIDATE_MAX_AGE_SECONDS", "86400")))
+VALIDATE_MAX_FUTURE = max(0, int(os.getenv("VALIDATE_MAX_FUTURE_SECONDS", "300")))
+DEBUG_DUMP_MAX      = max(0, int(os.getenv("UPLOAD_DEBUG_DUMP_MAX", "20")))
 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
+_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 routes = RouteManager(UPLOAD_API_URL)
 _upload_sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
 
@@ -33,6 +46,7 @@ _started = time.monotonic()
 _stats = {
     "batches_received": 0,
     "items_received": 0,
+    "items_dropped_validation": 0,
     "uploads_success": 0,
     "uploads_failed": 0,
     "items_accepted": 0,
@@ -40,12 +54,179 @@ _stats = {
 _totals = {"accepted": 0, "rejected": 0, "duplicates": 0}
 _events: deque = deque()
 _active_tasks: list = []
+_vdrop: Counter = Counter()
+_vlogged: Counter = Counter()
+_dbg_written = 0
+# Причина полной остановки выгрузки (заблокированный/некорректный MAIN_ADDRESS); пусто = работаем.
+_stop_reason = ""
 
 RATE_WINDOWS = (("10m", 600), ("30m", 1800), ("60m", 3600))
 _dom_buckets: deque = deque()
 _dom_totals = {"s": Counter(), "x": Counter()}
 _DOM_MAX = 1000
 
+# ───────────────────────── валидация (без jsonschema: ~8 мкс на элемент) ─────────────────────────
+
+_LABELS = frozenset((
+    "Business", "People", "Investing", "Health", "Law", "Economy", "Technology", "Sports",
+    "Cryptocurrency", "Environment", "Politics", "Finance", "Science", "Entertainment", "Social",
+))
+_EMOTIONS = frozenset((
+    "love", "admiration", "joy", "approval", "caring", "excitement", "gratitude", "desire", "anger",
+    "optimism", "disapproval", "grief", "annoyance", "pride", "curiosity", "neutral", "disgust",
+    "disappointment", "realization", "fear", "relief", "confusion", "remorse", "embarrassment",
+    "surprise", "sadness", "nervousness",
+))
+_SOURCE_TYPES = frozenset(("social", "news"))
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_EMB_DIM = 384
+_NUM = (int, float)
+
+
+def _num(x) -> bool:
+    # bool — подкласс int; NaN отсекается сравнением x == x
+    return isinstance(x, _NUM) and not isinstance(x, bool) and x == x
+
+
+def _check(it, now_ts: float) -> Optional[str]:
+    """Возвращает причину отбраковки или None. Мелкие необязательные поля с мусором чинит на месте."""
+    if type(it) is not dict:
+        return "bad_shape"
+    item = it.get("item")
+    an = it.get("analysis")
+    if type(item) is not dict or type(an) is not dict:
+        return "bad_shape"
+    if type(it.get("collected_at")) is not str:
+        return "collected_at"
+
+    ca = item.get("created_at")
+    if type(ca) is not str:
+        return "created_at"
+    try:
+        dt = datetime.fromisoformat(ca)
+    except ValueError:
+        return "created_at"
+    if dt.tzinfo is None:
+        return "created_at_tz"
+    age = now_ts - dt.timestamp()
+    if age < -VALIDATE_MAX_FUTURE:
+        return "created_at_future"
+    if VALIDATE_MAX_AGE and age > VALIDATE_MAX_AGE:
+        return "created_at_old"
+
+    dom, url = item.get("domain"), item.get("url")
+    if type(dom) is not str or not dom:
+        return "domain"
+    if type(url) is not str or not url.startswith(("http://", "https://")):
+        return "url"
+    lang = item.get("language")
+    if type(lang) is not str or not 1 <= len(lang) <= 3:
+        return "language"
+    rc = item.get("raw_content")
+    if type(rc) is not str or not rc.strip():
+        return "raw_content"
+    tc = item.get("translated_content")
+    if type(tc) is not str or not tc.strip():
+        return "translated_content"
+    eid = item.get("external_id")
+    if type(eid) is not str or not eid:
+        return "external_id"
+
+    s = item.get("summary")
+    if s is not None:
+        if s == "":
+            del item["summary"]
+        elif type(s) is not str:
+            return "summary_type"        # объект вместо строки = отклонение всего батча на сервере
+        else:
+            try:
+                if type(orjson.loads(s)) is not dict:
+                    return "summary_json"
+            except orjson.JSONDecodeError:
+                return "summary_json"
+
+    # необязательные поля: пустое/некорректное убираем, а не отклоняем элемент
+    a = item.get("author", "")
+    if a is not None and (a == "" or type(a) is not str or not _HEX40.match(a)):
+        item.pop("author", None)
+    p = item.get("picture")
+    if "picture" in item and (type(p) is not str or not p.startswith(("http://", "https://"))):
+        del item["picture"]
+    if item.get("external_parent_id") in ("", None):
+        item.pop("external_parent_id", None)
+    item.pop("platform", None)           # проставляется на сервере, слать нельзя
+
+    cl = an.get("classification")
+    if type(cl) is not dict or cl.get("label") not in _LABELS:
+        return "label"
+    sc = cl.get("score")
+    if not _num(sc) or not 0 <= sc <= 1:
+        return "label_score"
+    se = an.get("sentiment")
+    if not _num(se) or not -1 <= se <= 1:
+        return "sentiment"
+    emb = an.get("embedding")
+    if type(emb) is not list or len(emb) != _EMB_DIM:
+        return "embedding_dim"
+    try:
+        if min(emb) == max(emb):         # нули / константа — сервер отклоняет
+            return "embedding_const"
+        if not math.isfinite(sum(emb)):
+            return "embedding_nan"
+    except TypeError:                    # null (NaN после сериализации) или нечисло в векторе
+        return "embedding_type"
+    if an.get("source_type") not in _SOURCE_TYPES:
+        return "source_type"
+    em = an.get("emotion")
+    if type(em) is not dict or not em.keys() >= _EMOTIONS:
+        return "emotion"
+    for v in em.values():
+        if not _num(v):
+            return "emotion_value"
+    kw = an.get("top_keywords")
+    if type(kw) is not list:
+        return "keywords"
+    for k in kw:
+        if type(k) is not str:
+            return "keywords"
+    ls = an.get("language_score")
+    if ls is not None and (not _num(ls) or not 0 <= ls <= 1):
+        return "language_score"
+    return None
+
+
+def validate_batch(items: list) -> list:
+    if not VALIDATE:
+        return items
+    now_ts = time.time()
+    ok: list = []
+    seen_url: set = set()
+    seen_id: set = set()
+    for it in items:
+        r = _check(it, now_ts)
+        if r is None:
+            item = it["item"]
+            key = (item["domain"], item["external_id"])
+            if item["url"] in seen_url or key in seen_id:
+                r = "dup_in_batch"       # дубль внутри батча не оплачивается
+            else:
+                seen_url.add(item["url"])
+                seen_id.add(key)
+        if r is None:
+            ok.append(it)
+            continue
+        _vdrop[r] += 1
+        if _vlogged[r] < 3:
+            _vlogged[r] += 1
+            try:
+                u = it["item"]["url"]
+            except Exception:
+                u = "?"
+            log.warning(f"🧹 элемент отброшен ({r}): {str(u)[:120]}")
+    return ok
+
+
+# ───────────────────────── статистика ─────────────────────────
 
 def _dom_record(items: list, kind: str):
     minute = int(time.time() // 60)
@@ -111,24 +292,62 @@ def _rates() -> dict:
     return out
 
 
-async def upload_to_api(items: list, main_address: str) -> Optional[dict]:
-    batch_json = json.dumps({"items": items, "kind": "SPOTTING"}, default=str, ensure_ascii=False)
+def _validation_snapshot() -> dict:
+    return {
+        "enabled": VALIDATE,
+        "max_age_s": VALIDATE_MAX_AGE,
+        "dropped": _stats["items_dropped_validation"],
+        "reasons": dict(_vdrop),
+    }
 
-    for attempt in range(MAX_RETRIES):
-        if attempt > 0:
-            delay = 2 ** attempt
-            log.info(f"🔄 Повторная попытка {attempt+1}/{MAX_RETRIES} через {delay}с...")
+
+# ───────────────────────── выгрузка ─────────────────────────
+
+_SPLIT = object()   # сервер вернул 413: батч надо разделить
+
+
+def _backoff(attempt: int) -> float:
+    """Экспоненциальная задержка с jitter: ~1-2с, ~2-4с, ~4-8с..."""
+    return min(30.0, 2.0 ** (attempt - 1)) * random.uniform(1.0, 2.0)
+
+
+def _dump_debug(file_id, items: list):
+    global _dbg_written
+    if _dbg_written >= DEBUG_DUMP_MAX:
+        return
+    _dbg_written += 1
+    try:
+        with open(f"/tmp/rejected_batch_{file_id}.json", "wb") as f:
+            f.write(orjson.dumps({"items": items[:3], "kind": "SPOTTING"}, default=str, option=orjson.OPT_INDENT_2))
+    except Exception as de:
+        log.warning(f"Не удалось сохранить debug файл: {de}")
+
+
+async def upload_to_api(items: list, main_address: str):
+    """dict ответа API | _SPLIT | None. Повторы по гайду: только 5xx / 429 / сетевые ошибки."""
+    global _stop_reason
+    body = orjson.dumps({"items": items, "kind": "SPOTTING"}, default=str)
+
+    delay = 0.0
+    for attempt in range(1, MAX_RETRIES + 1):
+        if _stop_reason:
+            return None
+        if delay:
+            log.info(f"🔄 Повторная попытка {attempt}/{MAX_RETRIES} через {delay:.1f}с...")
             await asyncio.sleep(delay)
+        delay = 0.0
 
         route = routes.pick()
         if route is None:
             log.error("❌ нет доступных маршрутов выгрузки")
+            delay = _backoff(attempt)
             continue
 
+        status, text, retry_after = 0, "", None
         await _upload_sem.acquire()
         t0 = time.monotonic()
         try:
-            payload, ctype = multipart_file(f"batch_{int(time.time())}.json", batch_json)
+            payload, ctype = multipart_file(f"batch_{int(time.time())}.json", body)
             async with route.request(
                 "POST",
                 UPLOAD_API_URL,
@@ -136,52 +355,83 @@ async def upload_to_api(items: list, main_address: str) -> Optional[dict]:
                 headers={"MAIN_ADDRESS": main_address, "Content-Type": ctype},
                 timeout=ClientTimeout(total=UPLOAD_API_TIMEOUT),
             ) as resp:
-                if resp.status == 200:
-                    data       = await resp.json()
-                    file_id    = data.get("file_id", "?")
-                    filtered   = data.get("filtered_items", 0)
-                    rejected   = data.get("rejected_items", 0)
-                    duplicates = data.get("duplicate_items", 0)
-                    proc_ms    = data.get("processing_time_ms", 0)
+                status = resp.status
+                raw = await resp.read()
+                if status == 200:
+                    data = orjson.loads(raw)
                     routes.report_success(route)
-
+                    rejected = data.get("rejected_items", 0)
                     log.info(
-                        f"✅ Загружено | file_id={file_id} | "
-                        f"отправлено={len(items)} принято={filtered} "
-                        f"отклонено={rejected} дубликаты={duplicates} | "
-                        f"API обработка={proc_ms}ms | {route.name} {(time.monotonic()-t0)*1000:.0f}ms"
+                        f"✅ Загружено | file_id={data.get('file_id', '?')} | "
+                        f"отправлено={len(items)} принято={data.get('filtered_items', 0)} "
+                        f"отклонено={rejected} дубликаты={data.get('duplicate_items', 0)} | "
+                        f"API обработка={data.get('processing_time_ms', 0)}ms | "
+                        f"{route.name} {(time.monotonic() - t0) * 1000:.0f}ms"
                     )
-
                     if rejected > 0:
-                        log.warning(f"⚠️ Полный ответ API: {json.dumps(data, ensure_ascii=False)[:2000]}")
-                        try:
-                            with open(f"/tmp/rejected_batch_{file_id}.json", "w") as dbf:
-                                json.dump({"items": items[:3], "kind": "SPOTTING"}, dbf, default=str, ensure_ascii=False, indent=2)
-                        except Exception as de:
-                            log.warning(f"Не удалось сохранить debug файл: {de}")
-
+                        log.warning(f"⚠️ Полный ответ API: {orjson.dumps(data).decode()[:2000]}")
+                        _dump_debug(data.get("file_id", "?"), items)
                     return data
-                err = await resp.text()
-                log.error(f"❌ HTTP {resp.status} via {route.name}: {err[:300]}")
-                if resp.status in ROUTE_FAIL_STATUS or is_mangled(resp.status, err):
-                    routes.report_failure(route)
-
+                text = raw.decode("utf-8", "replace")
+                retry_after = resp.headers.get("Retry-After")
         except asyncio.TimeoutError:
-            log.error(f"⏱️ Таймаут via {route.name} (попытка {attempt+1}/{MAX_RETRIES})")
+            log.error(f"⏱️ Таймаут via {route.name} (попытка {attempt}/{MAX_RETRIES})")
             routes.report_failure(route)
+            delay = random.uniform(0.1, 0.4)        # маршрут помечен плохим, следующая попытка пойдёт по другому
+            continue
         except Exception as e:
-            log.error(f"❌ Ошибка загрузки via {route.name} (попытка {attempt+1}/{MAX_RETRIES}): {type(e).__name__}: {e}")
+            log.error(f"❌ Ошибка загрузки via {route.name} (попытка {attempt}/{MAX_RETRIES}): {type(e).__name__}: {e}")
             routes.report_failure(route)
+            delay = random.uniform(0.1, 0.4)
+            continue
         finally:
             _upload_sem.release()
+
+        log.error(f"❌ HTTP {status} via {route.name}: {text[:300]}")
+        low = text.lower()
+
+        if status == 403 and ("main_address" in low or "blocked" in low):
+            _stop_reason = "main_address is blocked (HTTP 403): выгрузка остановлена"
+            log.critical(f"⛔ {_stop_reason}")
+            return None
+        if status == 400 and is_mangled(status, text):
+            routes.report_failure(route)            # прокси испортил multipart — это маршрут, а не данные
+            delay = random.uniform(0.1, 0.4)
+            continue
+        if status in (400, 422):
+            if "schema" in low:
+                _dump_debug(f"schema_{int(time.time())}", items)
+            return None                              # повтор бессмысленен
+        if status == 413:
+            return _SPLIT if len(items) > 1 else None
+        if status == 429:
+            try:
+                delay = min(60.0, float(retry_after)) if retry_after else _backoff(attempt)
+            except ValueError:
+                delay = _backoff(attempt)
+            continue
+        if status in ROUTE_FAIL_STATUS:
+            routes.report_failure(route)
+        if status >= 500:
+            delay = _backoff(attempt)
+            continue
+        if status in (403, 407, 451):                # ошибка маршрута, не сервера
+            delay = random.uniform(0.1, 0.4)
+            continue
+        return None                                  # прочие 4xx: повтор не поможет
 
     log.error(f"❌ Все {MAX_RETRIES} попытки загрузки исчерпаны")
     return None
 
 
-async def _upload_task(items: list):
+async def _send_chunk(items: list, depth: int = 0):
     result = await upload_to_api(items, MAIN_ADDRESS)
-    if result:
+    if result is _SPLIT and depth < 6:
+        half = len(items) // 2
+        log.warning(f"✂️ 413: делю батч {len(items)} -> {half}+{len(items) - half}")
+        await asyncio.gather(_send_chunk(items[:half], depth + 1), _send_chunk(items[half:], depth + 1))
+        return
+    if isinstance(result, dict):
         accepted = result.get("filtered_items", 0)
         _stats["uploads_success"] += 1
         _stats["items_accepted"] += accepted
@@ -195,42 +445,54 @@ async def _upload_task(items: list):
 async def handle_commit(request: web.Request) -> web.Response:
     global _active_tasks
     try:
-        items = await request.json()
+        items = orjson.loads(await request.read())
     except Exception as e:
         return web.Response(text=f"bad json: {e}", status=400)
 
     if not isinstance(items, list):
         return web.Response(text="expected array", status=400)
 
+    n = len(items)
     _stats["batches_received"] += 1
-    _stats["items_received"] += len(items)
-    log.info(f"📥 Батч получен: {len(items)} элементов")
+    _stats["items_received"] += n
+    valid = validate_batch(items)
+    dropped = n - len(valid)
+    if dropped:
+        _stats["items_dropped_validation"] += dropped
+        log.warning(f"🧹 валидация: отброшено {dropped} из {n}")
+    log.info(f"📥 Батч получен: {n} элементов" + (f" (к отправке {len(valid)})" if dropped else ""))
 
-    _active_tasks = [t for t in _active_tasks if not t.done()]
-    _active_tasks.append(asyncio.create_task(_upload_task(items)))
+    if valid:
+        _active_tasks = [t for t in _active_tasks if not t.done()]
+        for i in range(0, len(valid), UPLOAD_MAX_ITEMS):
+            _active_tasks.append(asyncio.create_task(_send_chunk(valid[i:i + UPLOAD_MAX_ITEMS])))
     return web.Response(text="received", status=200)
 
 
 async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({
-        "status": "ok",
+        "status": "ok" if not _stop_reason else "stopped",
+        "stop_reason": _stop_reason or None,
         "main_address": MAIN_ADDRESS or "NOT SET",
         "upload_api": UPLOAD_API_URL,
         "route": routes.active_name(),
         "stats": _stats,
+        "validation": _validation_snapshot(),
         "active_tasks": len(_active_tasks),
     })
 
 
 async def handle_stats(request: web.Request) -> web.Response:
     return web.json_response({
-        "status": "ok",
+        "status": "ok" if not _stop_reason else "stopped",
+        "stop_reason": _stop_reason or None,
         "uptime_s": int(time.monotonic() - _started),
         "totals": _totals,
         "rate": _rates(),
         "domains": _dom_snapshot(),
         "route": routes.active_name(),
         "stats": _stats,
+        "validation": _validation_snapshot(),
         "active_tasks": len(_active_tasks),
     })
 
@@ -240,15 +502,21 @@ async def handle_routes(request: web.Request) -> web.Response:
 
 
 async def on_startup(app: web.Application):
+    global _stop_reason
     app["route_task"] = asyncio.create_task(routes.run())
     if not await routes.wait_ready(30):
         log.error("⚠️ за 30с ни один маршрут не прошёл проверку; проверка продолжается в фоне")
     if not MAIN_ADDRESS:
-        log.error("❌ MAIN_ADDRESS не задан! Установи его в .env файле")
+        _stop_reason = "MAIN_ADDRESS не задан"
+        log.error("❌ MAIN_ADDRESS не задан! Установи его в .env файле — выгрузка отключена")
+    elif not _ADDR_RE.match(MAIN_ADDRESS):
+        _stop_reason = "MAIN_ADDRESS некорректен (нужно 0x + 40 hex-символов)"
+        log.error(f"❌ {_stop_reason} — выгрузка отключена, иначе API вернёт 400 на каждый батч")
     else:
         log.info(f"✅ Transactioneer запущен | address={MAIN_ADDRESS[:10]}...")
     log.info(f"   Upload API: {UPLOAD_API_URL}")
-    log.info(f"   Порт: {TRANSACTIONEER_PORT}")
+    log.info(f"   Порт: {TRANSACTIONEER_PORT} | max items/загрузка: {UPLOAD_MAX_ITEMS} | "
+             f"validate={VALIDATE} max_age={VALIDATE_MAX_AGE}s")
 
 
 async def on_cleanup(app: web.Application):
