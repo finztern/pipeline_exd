@@ -78,6 +78,8 @@ _EMOTIONS = frozenset((
     "surprise", "sadness", "nervousness",
 ))
 _SOURCE_TYPES = frozenset(("social", "news"))
+_REDDIT_ID = re.compile(r"^t[13]_[0-9a-z]+$")
+_X_DOMAINS = frozenset(("x.com", "twitter.com"))
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _EMB_DIM = 384
 _NUM = (int, float)
@@ -131,6 +133,21 @@ def _check(it, now_ts: float) -> Optional[str]:
     eid = item.get("external_id")
     if type(eid) is not str or not eid:
         return "external_id"
+    # гайд, раздел 3: host url совпадает с domain
+    host = url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
+    d = dom.lower()
+    if host != d and not host.endswith("." + d):
+        return "url_domain"
+    if d == "reddit.com":
+        # t3_ = пост, t1_ = комментарий; у ответа родитель с префиксом t3_/t1_, у поста родителя нет
+        if not _REDDIT_ID.match(eid) or eid[3:] not in url:
+            return "reddit_external_id"
+        par = item.get("external_parent_id")
+        if eid.startswith("t3_"):
+            if par:
+                return "reddit_post_parent"
+        elif not par or not _REDDIT_ID.match(par):
+            return "reddit_comment_parent"
 
     s = item.get("summary")
     if s is not None:
@@ -152,8 +169,10 @@ def _check(it, now_ts: float) -> Optional[str]:
     p = item.get("picture")
     if "picture" in item and (type(p) is not str or not p.startswith(("http://", "https://"))):
         del item["picture"]
-    if item.get("external_parent_id") in ("", None):
-        item.pop("external_parent_id", None)
+    if item.get("external_parent_id") == "":
+        item["external_parent_id"] = None
+    if "external_parent_id" not in item and dom.lower() not in _X_DOMAINS:
+        item["external_parent_id"] = None        # как в примерах гайда: у верхнеуровневых элементов явный null
     item.pop("platform", None)           # проставляется на сервере, слать нельзя
 
     cl = an.get("classification")
@@ -181,7 +200,7 @@ def _check(it, now_ts: float) -> Optional[str]:
     if type(em) is not dict or not em.keys() >= _EMOTIONS:
         return "emotion"
     for v in em.values():
-        if not _num(v):
+        if not _num(v) or not 0 <= v <= 1:
             return "emotion_value"
     kw = an.get("top_keywords")
     if type(kw) is not list:

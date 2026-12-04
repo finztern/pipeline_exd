@@ -430,9 +430,15 @@ def process_batch(
             dropped_no_analysis += 1
             failed_ids.add(id)          # сбой на любом куске длинного текста = отбрасываем элемент целиком
             continue
+        # Анализ шёл по тексту без ссылок (tag выше), а в translated_content ссылки возвращаем: для английского
+        # он обязан совпадать с raw_content, для остальных ссылки — часть перевода, как в примерах гайда.
+        _translated = processed.translation.translation
+        _suffix = processed.item.get("links_suffix") if hasattr(processed.item, "get") else None
+        if _suffix and not _translated.endswith(_suffix):
+            _translated += _suffix
         prot_item: ProtocolItem = ProtocolItem(
             raw_content=Content(processed.item.content),
-            translated_content=Content(processed.translation.translation),
+            translated_content=Content(_translated),
             created_at=processed.item.created_at,
             domain=processed.item.domain,
             url=Url(processed.item.url),
@@ -492,7 +498,7 @@ def process_batch(
             analysis=_analysis,
             collection_client_version=_CLIENT_VERSION,
             collection_module=_COLLECTION_MODULE,
-            collected_at=CollectedAt(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"),
+            collected_at=CollectedAt(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
         )
         if not complete_processes.get(id, {}):
             complete_processes[id] = []

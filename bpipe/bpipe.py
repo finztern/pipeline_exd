@@ -319,6 +319,8 @@ async def handle_receive_item(request: web.Request) -> web.Response:
             processed_item.item["userprofile_url"] = UserProfileUrl(raw_item["item"]["userprofile_url"])
         if raw_item["item"].get("summary"):
             processed_item.item["summary"] = raw_item["item"]["summary"]
+        if raw_item["item"].get("links_suffix"):
+            processed_item.item["links_suffix"] = raw_item["item"]["links_suffix"]
         if raw_item["item"].get("picture"):
             processed_item.item["picture"] = raw_item["item"]["picture"]
 

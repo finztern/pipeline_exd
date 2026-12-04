@@ -34,6 +34,8 @@ PORT        = int(os.getenv("GPU_TRANSLATOR_PORT", "8004"))
 UPIPE_URL   = os.getenv("UPIPE_URL", "").strip()
 QUEUE_SIZE  = int(os.getenv("GPU_QUEUE_SIZE", "2000"))
 BATCH_SIZE  = max(1, int(os.getenv("GPU_BATCH_SIZE", "16")))
+# drop (по умолчанию) | pass — пропускать идентичный перевод маршрута mul (старое поведение)
+MUL_IDENTICAL_ACTION = os.getenv("MUL_IDENTICAL_ACTION", "drop").strip().lower()
 MAX_WAIT    = max(0.1, float(os.getenv("GPU_MAX_WAIT_SECONDS", "5")))
 MIN_BATCH   = max(1, min(BATCH_SIZE, int(os.getenv("GPU_MIN_BATCH", "1"))))
 INFLIGHT    = max(1, int(os.getenv("GPU_INFLIGHT", "2")))
@@ -373,7 +375,9 @@ async def _process_batch(loop, backend: Backend, items: list):
         out = out.strip()
         same = out == item["content"].strip()
         mul = item.get("translate_route") == "mul"
-        if not out or (same and not mul):
+        if not out or (same and (not mul or MUL_IDENTICAL_ACTION != "pass")):
+            # гайд Exorde: не-английский элемент с translated_content == raw_content штрафуется («laziness»), а язык
+            # здесь — лишь догадка детектора. Поэтому по умолчанию такие элементы отбрасываем.
             _stats["identical"] += 1
             continue
         if same:

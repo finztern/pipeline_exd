@@ -163,7 +163,8 @@ _EN_WORDS = frozenset(
 )
 _WORD_RE = re.compile(r"[a-z']+")
 _STRIP_RE = re.compile(r"https?://\S+|@\w+|#\w+")
-_LINKS_TAIL_RE = re.compile(r"(?:\s+--https?://\S+)+\s*$")
+# хвост со ссылками, который не нужно переводить: прежний "\n--url\n--url" и формат A гайда "текст -- url1 url2"
+_LINKS_TAIL_RE = re.compile(r"(?:\s+--https?://\S+)+\s*$|\s+--\s+https?://\S+(?:\s+https?://\S+)*\s*$")
 
 _seen_ids: set = set()          # хеши external_id (int вместо строк: в разы меньше памяти)
 _seen_order: deque = deque()    # порядок вставки для вытеснения самых старых
@@ -259,7 +260,7 @@ def _norm_lang(lang: str) -> str:
 
 
 def _split_links(content: str) -> tuple[str, str]:
-    if "--http" not in content:     # быстрый путь: regex без этого литерала не совпадёт
+    if "--http" not in content and " -- http" not in content:     # быстрый путь: без этих литералов regex не совпадёт
         return content, ""
     m = _LINKS_TAIL_RE.search(content)
     if not m:

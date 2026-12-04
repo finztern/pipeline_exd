@@ -78,6 +78,11 @@ def test_validation():
         "emotion": lambda it: it["analysis"]["emotion"].pop("joy"),
         "sentiment": lambda it: it["analysis"].__setitem__("sentiment", 1.5),
         "bad_shape": lambda it: it.pop("analysis"),
+        "url_domain": lambda it: it["item"].__setitem__("url", "https://www.example.org/r/x/comments/abc0/t/def0/"),
+        "reddit_external_id": lambda it: it["item"].__setitem__("external_id", "t9_def0"),
+        "reddit_comment_parent": lambda it: it["item"].__setitem__("external_parent_id", ""),
+        "reddit_post_parent": lambda it: it["item"].update({"external_id": "t3_def0", "external_parent_id": "t3_abc"}),
+        "emotion_value": lambda it: it["analysis"]["emotion"].__setitem__("joy", 1.7),
     }
     for want, mut in cases.items():
         got = reason(mut)
@@ -85,9 +90,16 @@ def test_validation():
 
     # починка необязательных полей: пустой author/picture/parent_id и platform убираются, элемент проходит
     it = good()
-    it["item"].update({"author": "", "picture": "ftp://x", "external_parent_id": "", "platform": "reddit"})
+    it["item"].update({"author": "", "picture": "ftp://x", "platform": "reddit"})
     assert tx._check(it, time.time()) is None
-    assert not {"author", "picture", "external_parent_id", "platform"} & it["item"].keys()
+    assert not {"author", "picture", "platform"} & it["item"].keys()
+    # пост: пустой/отсутствующий родитель -> явный null (как в примерах гайда)
+    post = good(7)
+    post["item"].update({"external_id": "t3_def7", "external_parent_id": ""})
+    assert tx._check(post, time.time()) is None and post["item"]["external_parent_id"] is None
+    post = good(8)
+    post["item"].update({"external_id": "t3_def8"}); del post["item"]["external_parent_id"]
+    assert tx._check(post, time.time()) is None and post["item"]["external_parent_id"] is None
     it = good()
     it["item"]["author"] = "ВасяПупкин"        # не SHA1 — иначе сервер отклонит весь батч
     assert tx._check(it, time.time()) is None and "author" not in it["item"]

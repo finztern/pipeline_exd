@@ -40,6 +40,29 @@ def extract_links(c: dict) -> list[str]:
 
 
 NSFW_KEYS = ("over_18", "over18", "link_over_18")
+_IMG_HOSTS = ("i.redd.it", "preview.redd.it", "external-preview.redd.it", "i.imgur.com")
+_IMG_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+
+
+def _is_image(u) -> bool:
+    if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+        return False
+    rest = u.split("://", 1)[1]
+    host, _, path = rest.partition("/")
+    return host.lower() in _IMG_HOSTS or path.split("?", 1)[0].lower().endswith(_IMG_EXT)
+
+
+def pick_picture(c: dict) -> str:
+    """picture — только реальная картинка поста. url_overridden_by_dest у link-постов ведёт на статью, не на картинку."""
+    u = c.get("url_overridden_by_dest")
+    if _is_image(u):
+        return html.unescape(u)
+    for im in (c.get("preview") or {}).get("images", []):
+        s = html.unescape(((im.get("source") or {}).get("url")) or "")
+        if s.startswith(("http://", "https://")):
+            return s
+    t = c.get("thumbnail") or ""
+    return t if t.startswith(("http://", "https://")) else ""
 
 
 def build_item(c: dict) -> dict | None:
@@ -62,7 +85,7 @@ def build_item(c: dict) -> dict | None:
 
     links = [u for u in extract_links(c) if u != url and u not in content and html.unescape(content).find(u) < 0]
     if links:
-        content += "\n" + "\n".join("--" + u for u in links)
+        content += " -- " + " ".join(links)          # формат A из гайда: текст, " -- ", URL через пробел
 
     summary = {
         "score": str(c.get("score", c.get("ups", ""))),
@@ -87,9 +110,8 @@ def build_item(c: dict) -> dict | None:
     if author not in DELETED:
         item["author"] = author
         item["username"] = author
-        item["userprofile_url"] = f"https://www.reddit.com/user/{author}"
-    pic = c.get("url_overridden_by_dest") or c.get("thumbnail") or ""
-    if is_post and pic.startswith(("http://", "https://")):
+    pic = pick_picture(c) if is_post else ""
+    if pic:
         item["picture"] = pic
     return item
 

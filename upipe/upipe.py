@@ -39,7 +39,7 @@ GPU_TRANSLATOR_URL  = os.getenv("GPU_TRANSLATOR_URL", "").strip()
 GPU_RETRY_SECONDS   = float(os.getenv("GPU_RETRY_SECONDS", "2"))
 TRANSLATED_RETRIES  = max(1, int(os.getenv("UPIPE_TRANSLATED_RETRIES", "6")))
 
-PASSTHROUGH_FIELDS = ("username", "summary", "userprofile_url")
+PASSTHROUGH_FIELDS = ("username", "summary", "userprofile_url", "links_suffix")
 
 def _parse_bpipe_urls() -> list[str]:
     urls_env = os.getenv("BPIPE_URLS", "")
