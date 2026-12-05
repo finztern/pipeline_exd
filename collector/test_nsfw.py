@@ -96,6 +96,11 @@ async def main():
     CALLS.clear()
     assert await c._process_item(mk(600, "nsfw2", over_18=True)) == "OK" and CALLS == []
     c.NSFW_FILTER = True
+    # строковые "false"/"0" — не NSFW, "true" — NSFW
+    CALLS.clear()
+    assert await c._process_item(mk(640, "sfw", over_18="false")) == "OK"
+    assert await c._process_item(mk(641, "sfw", over_18="0")) == "OK"
+    assert await c._process_item(mk(642, "sfw", over_18="true")) == "filtered_nsfw"
     # режим skip: Reddit не проверяется (парсеры фильтруют сами), но флаг от парсера всё равно работает
     c.NSFW_REDDIT_MODE = "skip"
     CALLS.clear()

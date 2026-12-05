@@ -44,6 +44,13 @@ _IMG_HOSTS = ("i.redd.it", "preview.redd.it", "external-preview.redd.it", "i.img
 _IMG_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 
 
+def _flag(v) -> bool:
+    """Строки "false"/"0"/"" — это «нет», а не истина."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y")
+    return bool(v)
+
+
 def _is_image(u) -> bool:
     if not isinstance(u, str) or not u.startswith(("http://", "https://")):
         return False
@@ -68,22 +75,27 @@ def pick_picture(c: dict) -> str:
 def build_item(c: dict) -> dict | None:
     # Гайд Exorde (hard rule): NSFW собирать нельзя. У постов есть over_18; у комментариев флага обычно нет —
     # их сабреддит проверяет collector (NSFW_REDDIT_MODE=check), а если ваш парсер знает флаг, он отсекается здесь.
-    if any(c.get(k) for k in NSFW_KEYS):
+    if any(_flag(c.get(k)) for k in NSFW_KEYS):
         return None
     is_post = c.get("name", "").startswith("t3_") or "title" in c and "body" not in c
     author = c.get("author") or ""
-    title = c.get("title") or ""
-    text = c.get("selftext") if is_post else c.get("body")
-    text = (text or "").strip()
+    # Reddit в JSON экранирует & < > (&amp; &lt; &gt;), а на странице видны обычные символы — берём текст как на странице
+    title = html.unescape(c.get("title") or "").strip()
+    text = html.unescape((c.get("selftext") if is_post else c.get("body")) or "").strip()
+    if text in DELETED:
+        text = ""                                  # "[removed]" — не контент (у поста остаётся заголовок)
     content = f"{title}\n{text}".strip() if is_post else text
-    if text in DELETED and not title or not content:
+    if not content:
         return None
+    subreddit = str(c.get("subreddit") or "").strip()
+    if not subreddit:
+        return None                                # communityName не может быть пустым ("r/")
 
     ext_id = c.get("name") or (("t3_" if is_post else "t1_") + c["id"])
     permalink = c.get("permalink") or ""
     url = permalink if permalink.startswith("http") else "https://www.reddit.com" + permalink
 
-    links = [u for u in extract_links(c) if u != url and u not in content and html.unescape(content).find(u) < 0]
+    links = [u for u in extract_links(c) if u != url and u not in content]
     if links:
         content += " -- " + " ".join(links)          # формат A из гайда: текст, " -- ", URL через пробел
 
@@ -91,7 +103,7 @@ def build_item(c: dict) -> dict | None:
         "score": str(c.get("score", c.get("ups", ""))),
         "upvote_ratio": str(c.get("upvote_ratio", "")),
         "num_comments": str(c.get("num_comments", "")),
-        "communityName": "r/" + str(c.get("subreddit", "")),
+        "communityName": "r/" + subreddit,
         "data_type": "post" if is_post else "comment",
     }
 

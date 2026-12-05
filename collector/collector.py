@@ -971,7 +971,8 @@ async def _process_item(item) -> str:
 
     if NSFW_FILTER:
         for _k in _NSFW_FLAGS:
-            if item.get(_k):
+            _v = item.get(_k)
+            if _v and (_v.strip().lower() in _TRUE if isinstance(_v, str) else True):   # строка "false"/"0" — не флаг
                 _stats["filtered_nsfw"] += 1
                 return "filtered_nsfw"
 

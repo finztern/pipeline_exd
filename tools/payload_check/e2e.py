@@ -47,6 +47,10 @@ CASES = {
  "es_post_img":       post("1uk9p2x", "Mi nueva configuración de escritorio después de muchos meses de trabajo", "",
                           preview={"images":[{"source":{"url":"https://i.redd.it/setup9x.jpg"}}]}),
  "de_comment":        cm("ou8gz99", "Das ist wirklich ein sehr schöner Blickwinkel, danke für das Teilen mit uns allen", "t1_ou8gehn"),
+ "entities":          cm("ou8gent", "Tom &amp; Jerry &gt; Tweety, and also &lt;b&gt; stays text in this comment", "t3_1uhjuvy"),
+ "removed_selftext":  post("1uk9p2r", "Title survives while the body was removed by moderators", "[removed]"),
+ "no_subreddit":      cm("ou8gnos", "A comment whose subreddit field is missing from the source object", "t3_1uhjuvy", sub=""),
+ "str_false_flag":    post("1uk9p2f", "Post with a string false flag should still be collected fine", "some body text of the post", over_18="false"),
  "nsfw_post":         post("1uk9p2n", "Some title that is long enough for the filter", "body text of the post here", over_18=True),
  "deleted_author":    cm("ou8gdel", "A comment from a deleted account that still has plenty of text inside it", "t3_1uhjuvy", author="[deleted]"),
 }
@@ -166,6 +170,9 @@ for f in finals:
     if set(a["emotion"]) != EMO: bad(case, "эмоции не 27 ключей")
     if a["source_type"] != "social": bad(case, f"source_type={a['source_type']}")
     if "userprofile_url" in i: bad(case, "userprofile_url сконструирован, а не взят из источника")
+    if case == "entities" and i["raw_content"] != "Tom & Jerry > Tweety, and also <b> stays text in this comment": bad(case, f"HTML-сущности не раскрыты: {i['raw_content']!r}")
+    if case == "removed_selftext" and "[removed]" in i["raw_content"]: bad(case, "[removed] попал в контент")
+    if case == "no_subreddit": bad(case, "элемент без сабреддита не должен был дойти до отправки")
 print("\n=========== РЕЗУЛЬТАТ ПРОВЕРКИ ===========")
 print("элементов:", len(finals), "| проблем:", len(problems))
 for p in problems: print(" ✗", p)
