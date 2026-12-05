@@ -36,6 +36,14 @@ VALIDATE            = os.getenv("VALIDATE", "true").lower() in ("1", "true", "ye
 VALIDATE_MAX_AGE    = max(0, int(os.getenv("VALIDATE_MAX_AGE_SECONDS", "86400")))
 VALIDATE_MAX_FUTURE = max(0, int(os.getenv("VALIDATE_MAX_FUTURE_SECONDS", "300")))
 DEBUG_DUMP_MAX      = max(0, int(os.getenv("UPLOAD_DEBUG_DUMP_MAX", "20")))
+# warn (по умолчанию): нарушения платформенных правил только считаются и логируются; drop: такие элементы отбрасываются
+VALIDATE_PLATFORM   = os.getenv("VALIDATE_PLATFORM", "warn").strip().lower()
+# Предохранитель: если валидация выбросила >= RATIO элементов за окно из WINDOW штук, это почти наверняка ошибка
+# правил или парсера, а не «весь поток плохой» — на BYPASS секунд пропускаем элементы как раньше и громко сообщаем.
+VALIDATE_FAILSAFE   = os.getenv("VALIDATE_FAILSAFE", "true").lower() in ("1", "true", "yes", "on")
+FAILSAFE_WINDOW     = max(20, int(os.getenv("VALIDATE_FAILSAFE_WINDOW", "200")))
+FAILSAFE_RATIO      = float(os.getenv("VALIDATE_FAILSAFE_RATIO", "0.9"))
+FAILSAFE_BYPASS_S   = max(10, int(os.getenv("VALIDATE_FAILSAFE_BYPASS_SECONDS", "120")))
 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -47,6 +55,7 @@ _stats = {
     "batches_received": 0,
     "items_received": 0,
     "items_dropped_validation": 0,
+    "items_validation_bypassed": 0,
     "uploads_success": 0,
     "uploads_failed": 0,
     "items_accepted": 0,
@@ -55,6 +64,10 @@ _totals = {"accepted": 0, "rejected": 0, "duplicates": 0}
 _events: deque = deque()
 _active_tasks: list = []
 _vdrop: Counter = Counter()
+_vwarn: Counter = Counter()
+_win_n = 0
+_win_drop = 0
+_bypass_until = 0.0
 _vlogged: Counter = Counter()
 _dbg_written = 0
 # Причина полной остановки выгрузки (заблокированный/некорректный MAIN_ADDRESS); пусто = работаем.
@@ -133,21 +146,6 @@ def _check(it, now_ts: float) -> Optional[str]:
     eid = item.get("external_id")
     if type(eid) is not str or not eid:
         return "external_id"
-    # гайд, раздел 3: host url совпадает с domain
-    host = url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
-    d = dom.lower()
-    if host != d and not host.endswith("." + d):
-        return "url_domain"
-    if d == "reddit.com":
-        # t3_ = пост, t1_ = комментарий; у ответа родитель с префиксом t3_/t1_, у поста родителя нет
-        if not _REDDIT_ID.match(eid) or eid[3:] not in url:
-            return "reddit_external_id"
-        par = item.get("external_parent_id")
-        if eid.startswith("t3_"):
-            if par:
-                return "reddit_post_parent"
-        elif not par or not _REDDIT_ID.match(par):
-            return "reddit_comment_parent"
 
     s = item.get("summary")
     if s is not None:
@@ -214,8 +212,33 @@ def _check(it, now_ts: float) -> Optional[str]:
     return None
 
 
+def _platform_check(item: dict) -> Optional[str]:
+    """Правила гайда, раздел 3 (host url == domain, формат id и родителя Reddit). Сервер на них, судя по практике,
+    не отклоняет, а нестандартные парсеры (threads.com vs threads.net, mastodon-инстансы, twitter.com vs x.com) их
+    нарушают, поэтому по умолчанию это предупреждения (VALIDATE_PLATFORM=warn), а не причина выбросить элемент."""
+    url, dom, eid = item["url"], item["domain"], item["external_id"]
+    host = url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
+    d = dom.lower()
+    if host != d and not host.endswith("." + d):
+        return "url_domain"
+    if d == "reddit.com":
+        if not _REDDIT_ID.match(eid) or eid[3:] not in url:
+            return "reddit_external_id"
+        par = item.get("external_parent_id")
+        if eid.startswith("t3_"):
+            if par:
+                return "reddit_post_parent"
+        elif not par or not _REDDIT_ID.match(par):
+            return "reddit_comment_parent"
+    return None
+
+
 def validate_batch(items: list) -> list:
+    global _win_n, _win_drop, _bypass_until
     if not VALIDATE:
+        return items
+    if VALIDATE_FAILSAFE and time.monotonic() < _bypass_until:
+        _stats["items_validation_bypassed"] += len(items)
         return items
     now_ts = time.time()
     ok: list = []
@@ -223,6 +246,16 @@ def validate_batch(items: list) -> list:
     seen_id: set = set()
     for it in items:
         r = _check(it, now_ts)
+        if r is None:
+            w = _platform_check(it["item"])
+            if w:
+                if VALIDATE_PLATFORM == "drop":
+                    r = w
+                else:
+                    _vwarn[w] += 1
+                    if _vlogged["w_" + w] < 3:
+                        _vlogged["w_" + w] += 1
+                        log.warning(f"⚠️ нарушение правила платформы ({w}, элемент отправляется): {str(it['item']['url'])[:120]}")
         if r is None:
             item = it["item"]
             key = (item["domain"], item["external_id"])
@@ -242,6 +275,16 @@ def validate_batch(items: list) -> list:
             except Exception:
                 u = "?"
             log.warning(f"🧹 элемент отброшен ({r}): {str(u)[:120]}")
+    if VALIDATE_FAILSAFE:
+        _win_n += len(items)
+        _win_drop += len(items) - len(ok)
+        if _win_n >= FAILSAFE_WINDOW:
+            if _win_drop / _win_n >= FAILSAFE_RATIO:
+                _bypass_until = time.monotonic() + FAILSAFE_BYPASS_S
+                log.critical(
+                    f"🚨 валидация отбросила {_win_drop} из {_win_n} последних элементов — это похоже на ошибку правил или "
+                    f"парсера. Предохранитель: {FAILSAFE_BYPASS_S}с элементы идут без валидации. Причины: {dict(_vdrop.most_common(5))}")
+            _win_n = _win_drop = 0
     return ok
 
 
@@ -316,7 +359,11 @@ def _validation_snapshot() -> dict:
         "enabled": VALIDATE,
         "max_age_s": VALIDATE_MAX_AGE,
         "dropped": _stats["items_dropped_validation"],
+        "bypassed": _stats["items_validation_bypassed"],
+        "bypass_active": time.monotonic() < _bypass_until,
+        "platform_mode": VALIDATE_PLATFORM,
         "reasons": dict(_vdrop),
+        "platform_warnings": dict(_vwarn),
     }
 
 
@@ -409,7 +456,7 @@ async def upload_to_api(items: list, main_address: str):
         log.error(f"❌ HTTP {status} via {route.name}: {text[:300]}")
         low = text.lower()
 
-        if status == 403 and ("main_address" in low or "blocked" in low):
+        if status == 403 and "main_address" in low and ("block" in low or "ban" in low):
             _stop_reason = "main_address is blocked (HTTP 403): выгрузка остановлена"
             log.critical(f"⛔ {_stop_reason}")
             return None

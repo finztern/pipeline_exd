@@ -78,10 +78,6 @@ def test_validation():
         "emotion": lambda it: it["analysis"]["emotion"].pop("joy"),
         "sentiment": lambda it: it["analysis"].__setitem__("sentiment", 1.5),
         "bad_shape": lambda it: it.pop("analysis"),
-        "url_domain": lambda it: it["item"].__setitem__("url", "https://www.example.org/r/x/comments/abc0/t/def0/"),
-        "reddit_external_id": lambda it: it["item"].__setitem__("external_id", "t9_def0"),
-        "reddit_comment_parent": lambda it: it["item"].__setitem__("external_parent_id", ""),
-        "reddit_post_parent": lambda it: it["item"].update({"external_id": "t3_def0", "external_parent_id": "t3_abc"}),
         "emotion_value": lambda it: it["analysis"]["emotion"].__setitem__("joy", 1.7),
     }
     for want, mut in cases.items():
@@ -104,6 +100,27 @@ def test_validation():
     it["item"]["author"] = "ВасяПупкин"        # не SHA1 — иначе сервер отклонит весь батч
     assert tx._check(it, time.time()) is None and "author" not in it["item"]
 
+    # платформенные правила: по умолчанию предупреждение, элемент проходит; в режиме drop — отбрасывается
+    plat = {
+        "url_domain": lambda it: it["item"].__setitem__("url", "https://www.example.org/r/x/comments/abc0/t/def0/"),
+        "reddit_external_id": lambda it: it["item"].__setitem__("external_id", "t9_def0"),
+        "reddit_comment_parent": lambda it: it["item"].__setitem__("external_parent_id", ""),
+        "reddit_post_parent": lambda it: it["item"].update({"external_id": "t3_def0", "external_parent_id": "t3_abc"}),
+    }
+    for want, mut in plat.items():
+        it = good(); mut(it)
+        assert tx._check(it, time.time()) is None, want                   # жёсткие правила не трогают
+        assert tx._platform_check(it["item"]) == want, (want, tx._platform_check(it["item"]))
+        tx.VALIDATE_PLATFORM = "warn"; tx._vwarn.clear()
+        assert len(tx.validate_batch([it])) == 1 and tx._vwarn[want] == 1    # warn: проходит
+        tx.VALIDATE_PLATFORM = "drop"
+        it2 = good(); mut(it2)
+        assert len(tx.validate_batch([it2])) == 0                             # drop: отброшен
+    tx.VALIDATE_PLATFORM = "warn"
+    # нестандартные домены (threads.net vs threads.com, mastodon) проходят
+    it = good(); it["item"].update({"domain": "threads.net", "url": "https://www.threads.com/@a/post/xyz", "external_id": "xyz"})
+    del it["item"]["external_parent_id"]
+    assert len(tx.validate_batch([it])) == 1
     # дубль внутри батча
     a, b = good(1), good(1)
     assert len(tx.validate_batch([a, b, good(2)])) == 2
@@ -178,6 +195,27 @@ async def run_scenario(script):
     return seen, tx.routes, dict(tx._stats)
 
 
+def test_failsafe():
+    tx.VALIDATE_FAILSAFE, tx.FAILSAFE_WINDOW, tx.FAILSAFE_RATIO, tx.FAILSAFE_BYPASS_S = True, 50, 0.9, 30
+    tx._win_n = tx._win_drop = 0; tx._bypass_until = 0.0
+    bad = []
+    for i in range(50):
+        it = good(i); it["analysis"]["embedding"] = [0.0] * 384
+        bad.append(it)
+    assert tx.validate_batch(bad) == []                      # окно набралось: всё отброшено, предохранитель сработал
+    assert tx._bypass_until > time.monotonic()
+    pas = tx.validate_batch([good(900)] + [dict(b) for b in bad[:3]])
+    assert len(pas) == 4                                     # в режиме bypass элементы идут как раньше
+    assert tx._validation_snapshot()["bypass_active"] is True
+    tx._bypass_until = 0.0                                   # окончание bypass: валидация снова работает
+    assert len(tx.validate_batch([good(901), bad[0]])) == 1
+    # доля ниже порога — предохранитель не трогаем
+    tx._win_n = tx._win_drop = 0
+    mix = [good(1000 + i) for i in range(40)] + bad[:10]
+    assert len(tx.validate_batch(mix)) == 40 and tx._bypass_until == 0.0
+    print("✔ предохранитель валидации")
+
+
 async def test_upload():
     tx._backoff = lambda attempt: 0.01
     ok = (200, None)
@@ -199,6 +237,9 @@ async def test_upload():
 
     seen, r, st = await run_scenario([(403, {"error": "forbidden by proxy"}), ok])
     assert seen == [4, 4] and st["uploads_success"] == 1          # 403 от прокси: другой маршрут
+
+    seen, r, st = await run_scenario([(403, {"error": "Sorry, you have been blocked"}), ok])
+    assert seen == [4, 4] and not tx._stop_reason and st["uploads_success"] == 1, (seen, tx._stop_reason)   # прокси/WAF: другой маршрут
 
     seen, r, st = await run_scenario([(403, {"error": "main_address is blocked"}), ok])
     assert seen == [4] and tx._stop_reason and st["uploads_failed"] == 1, (seen, tx._stop_reason)
@@ -247,6 +288,7 @@ async def test_commit_endpoint():
 
 if __name__ == "__main__":
     test_validation()
+    test_failsafe()
     bench_validation()
     asyncio.run(test_upload())
     asyncio.run(test_commit_endpoint())
