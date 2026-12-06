@@ -6,6 +6,7 @@ import random
 import re
 import sys
 import time
+import zlib
 from collections import Counter, deque
 from datetime import datetime
 from typing import Optional
@@ -77,6 +78,26 @@ RATE_WINDOWS = (("10m", 600), ("30m", 1800), ("60m", 3600))
 _dom_buckets: deque = deque()
 _dom_totals = {"s": Counter(), "x": Counter()}
 _DOM_MAX = 1000
+
+# Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
+# для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
+# Сводка: ./run.sh logs --no-color --since 10m ... | python3 tools/trace_latency.py
+TRACE_SAMPLE = int(os.getenv("TRACE_SAMPLE", "0") or 0)
+
+
+def _trace(stage: str, eid) -> None:
+    if TRACE_SAMPLE and eid and zlib.crc32(str(eid).encode()) % TRACE_SAMPLE == 0:
+        log.info(f"TRACE {stage} {eid} {time.time():.3f}")
+
+
+def _trace_items(stage: str, items) -> None:
+    if TRACE_SAMPLE:
+        for it in items:
+            try:
+                _trace(stage, it["item"].get("external_id"))
+            except Exception:
+                pass
+
 
 # ───────────────────────── валидация (без jsonschema: ~8 мкс на элемент) ─────────────────────────
 
@@ -503,9 +524,11 @@ async def _send_chunk(items: list, depth: int = 0):
         _stats["items_accepted"] += accepted
         _record(accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
         _dom_record(items, "s")
+        _trace_items("t_done", items)
     else:
         _stats["uploads_failed"] += 1
         _dom_record(items, "x")
+        _trace_items("t_fail", items)
 
 
 async def handle_commit(request: web.Request) -> web.Response:
@@ -518,6 +541,7 @@ async def handle_commit(request: web.Request) -> web.Response:
     if not isinstance(items, list):
         return web.Response(text="expected array", status=400)
 
+    _trace_items("t_in", items)
     n = len(items)
     _stats["batches_received"] += 1
     _stats["items_received"] += n

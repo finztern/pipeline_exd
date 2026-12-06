@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from collections import Counter, deque
 from datetime import datetime, timezone
 from itertools import islice
@@ -960,11 +961,24 @@ async def _nsfw_state(sub: str):
     return res
 
 
+# Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
+# для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
+# Сводка: ./run.sh logs --no-color --since 10m ... | python3 tools/trace_latency.py
+TRACE_SAMPLE = int(os.getenv("TRACE_SAMPLE", "0") or 0)
+
+
+def _trace(stage: str, eid) -> None:
+    if TRACE_SAMPLE and eid and zlib.crc32(str(eid).encode()) % TRACE_SAMPLE == 0:
+        log.info(f"TRACE {stage} {eid} {time.time():.3f}")
+
+
 async def _process_item(item) -> str:
     if not isinstance(item, dict) or not isinstance(item.get("content", ""), str):
         return "invalid_item"
 
     _stats["received"] += 1
+    if TRACE_SAMPLE:
+        _trace("c_in", item.get("external_id"))
     content = item.get("content", "")
     domain = item.get("domain", "")
     _dom_record(domain, "r")
@@ -1098,10 +1112,12 @@ async def _process_item(item) -> str:
             _url_submit(url, False)
 
     if gpu_route:
+        _trace("c_gpu", ext_id)
         _forward_gpu(item, raw_item)
         _dom_record(domain, "f")
         return "to_gpu"
 
+    _trace("c_out", ext_id)
     if await forward_to_upipe(item):
         _stats["forwarded"] += 1
         if isinstance(url, str) and url:

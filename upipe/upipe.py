@@ -5,6 +5,7 @@ import multiprocessing as mp
 import os
 import sys
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
@@ -213,6 +214,17 @@ def _spawn(coro):
     task.add_done_callback(_bg_tasks.discard)
 
 
+# Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
+# для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
+# Сводка: ./run.sh logs --no-color --since 10m ... | python3 tools/trace_latency.py
+TRACE_SAMPLE = int(os.getenv("TRACE_SAMPLE", "0") or 0)
+
+
+def _trace(stage: str, eid) -> None:
+    if TRACE_SAMPLE and eid and zlib.crc32(str(eid).encode()) % TRACE_SAMPLE == 0:
+        log.info(f"TRACE {stage} {eid} {time.time():.3f}")
+
+
 async def worker_loop(worker_id: int):
     global _stats, _pool
     log.info(f"👷 Upipe-воркер #{worker_id} запущен")
@@ -221,6 +233,7 @@ async def worker_loop(worker_id: int):
     while True:
         try:
             item, raw_item = await _process_queue.get()
+            _trace("u_get", raw_item.get("external_id"))
 
             try:
                 tr = None
@@ -254,6 +267,7 @@ async def worker_loop(worker_id: int):
                 if prio:
                     payload["priority"] = prio
 
+                _trace("u_out", raw_item.get("external_id"))
                 ok = await forward_to_bpipe(payload)
                 if ok:
                     _stats["forwarded"] += 1
@@ -314,6 +328,7 @@ async def handle_receive_item(request: web.Request) -> web.Response:
             )
         return web.Response(text="queue_full", status=503)
 
+    _trace("u_in", raw_item.get("external_id"))
     await _process_queue.put((item, raw_item))
     return web.Response(text="received")
 
