@@ -51,6 +51,10 @@ SEND_RETRIES = max(1, int(os.getenv("GPU_SEND_RETRIES", "4")))
 SEND_CONCURRENCY = max(1, int(os.getenv("GPU_SEND_CONCURRENCY", "20")))   # одновременных POST обратно в upipe
 # Диагностика: сколько «идентичных» переводов (перевод == оригинал) вывести в лог с языком и началом текста; 0 = выключено
 IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
+# Что делать с переводом, упёршимся в потолок длины (почти наверняка зацикливание/галлюцинация, а не перевод):
+# drop (по умолчанию) — отбросить элемент; pass — отправить как есть (прежнее поведение)
+CAP_ACTION = os.getenv("GPU_CAP_ACTION", "drop").strip().lower()
+_CAPPED = "\x00capped\x00"
 NLLB_ONLY   = {x.strip().lower() for x in os.getenv("NLLB_ONLY", "").split(",") if x.strip()}
 COMPUTE     = os.getenv("GPU_COMPUTE_TYPE", "int8")
 DEVICE      = os.getenv("GPU_DEVICE", "cuda")
@@ -146,6 +150,17 @@ _lang_counts: Counter = Counter()
 _done_ts: deque = deque()
 RATE_WINDOWS = {"10m": 600, "30m": 1800, "60m": 3600}
 _bucket_items = 0  # сколько текстов сейчас лежит в buckets воркера
+_len_stats: dict = {}                # корзина длины текста -> [переведено, идентично, упёрлось в потолок]
+_LEN_BUCKETS = ((15, "<15"), (25, "15-24"), (40, "25-39"), (80, "40-79"), (10**9, "80+"))
+
+
+def _len_bucket(n: int) -> str:
+    for lim, name in _LEN_BUCKETS:
+        if n < lim:
+            return name
+    return "80+"
+
+
 _ident_langs: Counter = Counter()   # языки, на которых перевод совпал с оригиналом (потраченное впустую время GPU)
 _ident_logged = 0
 _wait_ema = 0.0     # скользящее среднее ожидания элемента в очереди переводчика до старта его батча, с
@@ -238,13 +253,14 @@ class Backend:
             if self.nllb:
                 kwargs["target_prefix"] = [[TARGET]] * len(batch)
             results = self.tr.translate_batch(batch, **kwargs)
-            _stats["hit_cap"] += sum(1 for r in results if len(r.hypotheses[0]) >= limit - 1)
+            capped = [len(r.hypotheses[0]) >= limit - 1 for r in results]
+            _stats["hit_cap"] += sum(capped)
             hyps = [r.hypotheses[0][1:] if self.nllb else r.hypotheses[0] for r in results]
             decoded = self.tok.batch_decode(
                 [self.tok.convert_tokens_to_ids(h) for h in hyps], skip_special_tokens=True,
             )
-            for i, t in zip(chunk, decoded):
-                out[i] = t
+            for i, t, cp in zip(chunk, decoded, capped):
+                out[i] = _CAPPED if (cp and CAP_ACTION == "drop") else t
         return out
 
 
@@ -386,6 +402,11 @@ async def _process_batch(loop, backend: Backend, items: list):
         if out is None:
             _stats["too_long"] += 1
             continue
+        _b = _len_stats.setdefault(_len_bucket(len(item["content"])), [0, 0, 0])
+        if out == _CAPPED:
+            _stats["capped_dropped"] = _stats.get("capped_dropped", 0) + 1
+            _b[2] += 1
+            continue
         out = out.strip()
         same = out == item["content"].strip()
         mul = item.get("translate_route") == "mul"
@@ -393,6 +414,7 @@ async def _process_batch(loop, backend: Backend, items: list):
             # гайд Exorde: не-английский элемент с translated_content == raw_content штрафуется («laziness»), а язык
             # здесь — лишь догадка детектора. Поэтому по умолчанию такие элементы отбрасываем.
             _stats["identical"] += 1
+            _b[1] += 1
             _lg = str(item.get("detected_lang", "")).lower()
             _ident_langs[_lg] += 1
             if _ident_logged < IDENT_LOG_MAX:
@@ -402,6 +424,7 @@ async def _process_batch(loop, backend: Backend, items: list):
         if same:
             _stats["mul_identical_passed"] += 1
         _stats["translated"] += 1
+        _b[0] += 1
         _lang_counts[str(item.get("detected_lang", "")).lower()] += 1
         task = asyncio.create_task(_send_back(item, out))
         _bg.add(task)
@@ -549,6 +572,7 @@ async def handle_stats(request: web.Request) -> web.Response:
         "wait_ema_s": round(_wait_ema, 2),
         "wait_max_recent_s": round(_wait_max, 2),
         "identical_by_lang": dict(_ident_langs.most_common(15)),
+        "by_len": {k: {"translated": v[0], "identical": v[1], "capped": v[2]} for k, v in sorted(_len_stats.items())},
         "stats": _stats,
         "languages": dict(_lang_counts.most_common()),
     })

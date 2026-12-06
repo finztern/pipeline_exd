@@ -25,7 +25,7 @@ class FakeBackend:
     """translate(): 'SAME' -> перевод совпал с оригиналом, 'LONG' -> None (слишком длинный), остальное -> 'EN: ' + текст"""
     def translate(self, texts, srcs):
         time.sleep(0.05)
-        return [None if "LONG" in t else (t if "SAME" in t else "EN: " + t) for t in texts]
+        return [None if "LONG" in t else (tg._CAPPED if "CAP" in t else (t if "SAME" in t else "EN: " + t)) for t in texts]
 
 
 class FakeTr:
@@ -48,7 +48,12 @@ def test_backend_hit_cap():
     before = tg._stats["hit_cap"]
     out = be.translate(["a b c d", "e f g", "h i j k l"], ["x"] * 3)
     assert len(out) == 3 and tg._stats["hit_cap"] - before == 1, (out, tg._stats["hit_cap"] - before)
-    print("✔ hit_cap считает гипотезы, упёршиеся в лимит декодирования")
+    assert out.count(tg._CAPPED) == 1 and out[2] != tg._CAPPED, out        # упёршийся в потолок помечен (drop по умолчанию)
+    tg.CAP_ACTION = "pass"
+    out = be.translate(["a b c d", "e f g", "h i j k l"], ["x"] * 3)
+    assert tg._CAPPED not in out, out                                      # pass: отдаём как есть
+    tg.CAP_ACTION = "drop"
+    print("✔ hit_cap считает упёршиеся в лимит, GPU_CAP_ACTION=drop помечает их, pass оставляет")
 
 
 async def main():
@@ -75,7 +80,7 @@ async def main():
     client = TestClient(TestServer(app))
     await client.start_server()
     for i in range(40):
-        txt = "SAME text %d" % i if i % 5 == 0 else ("LONG text %d" % i if i % 7 == 0 else "hola mundo %d" % i)
+        txt = "SAME text %d" % i if i % 5 == 0 else ("LONG text %d" % i if i % 7 == 0 else ("CAP text %d" % i if i % 11 == 0 else "hola mundo %d" % i))
         r = await client.post("/", json={"detected_lang": "es" if i % 2 else "tl", "content": txt, "external_id": f"t1_{i}"})
         assert r.status == 202, await r.text()
     for _ in range(100):
@@ -87,8 +92,12 @@ async def main():
     s = st["stats"]
     expect_same = len([i for i in range(40) if i % 5 == 0])
     expect_long = len([i for i in range(40) if i % 5 and i % 7 == 0])
-    assert s["identical"] == expect_same and s["too_long"] == expect_long, s
-    assert s["translated"] == 40 - expect_same - expect_long and s["returned"] == s["translated"] == len(got), (s, len(got))
+    expect_cap = len([i for i in range(40) if i % 5 and i % 7 and i % 11 == 0])
+    assert s["identical"] == expect_same and s["too_long"] == expect_long and s["capped_dropped"] == expect_cap, s
+    assert s["translated"] == 40 - expect_same - expect_long - expect_cap and s["returned"] == s["translated"] == len(got), (s, len(got))
+    bl = st["by_len"]
+    assert sum(v["translated"] + v["identical"] + v["capped"] for v in bl.values()) == 40 - expect_long, bl
+    assert sum(v["capped"] for v in bl.values()) == expect_cap and sum(v["identical"] for v in bl.values()) == expect_same, bl
     assert all(g["pretranslated"].startswith("EN: ") for g in got) and all("translate_route" not in g for g in got)
     assert sum(st["identical_by_lang"].values()) == expect_same, st["identical_by_lang"]
     assert st["wait_ema_s"] >= 0 and st["wait_max_recent_s"] >= 0 and s["batches"] >= 4

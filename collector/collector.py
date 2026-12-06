@@ -75,6 +75,11 @@ FT_LOW_CONF_MIN       = float(os.getenv("LANG_FT_LOW_CONF_MIN", "0.40"))
 
 EN_RESCUE_MIN_HITS  = int(os.getenv("EN_RESCUE_MIN_HITS", "2"))
 EN_RESCUE_RATIO     = float(os.getenv("EN_RESCUE_RATIO", "0.15"))
+# Короткие тексты детектор языка угадывает плохо (английское "Kindly dm me" -> de/so/cy), и их «перевод» чаще всего
+# совпадает с оригиналом — GPU зря тратит время, а элемент всё равно отбрасывается. Тексты короче N символов,
+# которые детектор счёл иностранными, перестают отправляться на перевод (0 = выключено, как раньше).
+# Подобрать N помогает translator_gpu /stats -> by_len (доля identical по длине).
+SHORT_FOREIGN_CHARS = int(os.getenv("SHORT_FOREIGN_CHARS", "0"))
 
 _ft = None
 if LANG_BACKEND not in ("langdetect", "fasttext", "shadow", "hybrid"):
@@ -177,7 +182,7 @@ _stats = {
     "foreign_sent": 0, "to_translate": 0, "truncated": 0, "errors": 0, "dropped": 0,
     "to_gpu": 0, "gpu_failed": 0, "filtered_time": 0, "rescued_en": 0, "filtered_url_dup": 0, "filtered_url_local": 0,
     "low_conf_routed": 0, "lang_neutral": 0,
-    "filtered_nsfw": 0, "nsfw_unknown": 0, "nsfw_lookups": 0, "nsfw_lookup_errors": 0,
+    "filtered_nsfw": 0, "nsfw_unknown": 0, "filtered_short_foreign": 0, "nsfw_lookups": 0, "nsfw_lookup_errors": 0,
 }
 _dom_buckets: deque = deque()
 _dom_totals = {"r": Counter(), "f": Counter()}
@@ -1081,6 +1086,10 @@ async def _process_item(item) -> str:
                         item["translate_route"] = "mul"
                     _stats["low_conf_routed"] += 1
                     reason = None
+            if SHORT_FOREIGN_CHARS and lang is not None and reason is None and len(content) < SHORT_FOREIGN_CHARS:
+                _stats["filtered_lang"] += 1
+                _stats["filtered_short_foreign"] += 1
+                return "filtered_lang"
             if lang is not None and reason is None:
                 item["detected_lang"] = lang
                 if GPU_BACKEND:
