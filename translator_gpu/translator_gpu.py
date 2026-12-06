@@ -55,6 +55,14 @@ IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
 # drop (по умолчанию) — отбросить элемент; pass — отправить как есть (прежнее поведение)
 CAP_ACTION = os.getenv("GPU_CAP_ACTION", "drop").strip().lower()
 _CAPPED = "\x00capped\x00"
+# Борьба с зацикливанием декодера (эксперимент, по умолчанию выключено): запрет повтора n-грамм и штраф за повтор.
+# Передаются в CTranslate2 translate_batch только если заданы. Оценка — по /stats: hit_cap_pct и dt_ema_s.
+NO_REPEAT_NGRAM = max(0, int(os.getenv("GPU_NO_REPEAT_NGRAM", "0")))
+REPETITION_PENALTY = float(os.getenv("GPU_REPETITION_PENALTY", "1.0"))
+# Диагностика: вывести в лог первые N переводов, упёршихся в потолок (исходник + начало вывода); 0 = выключено
+CAP_LOG_MAX = max(0, int(os.getenv("GPU_CAP_LOG_MAX", "0")))
+_cap_logged = 0
+_dt_ema = 0.0        # скользящее среднее времени батча, с
 NLLB_ONLY   = {x.strip().lower() for x in os.getenv("NLLB_ONLY", "").split(",") if x.strip()}
 COMPUTE     = os.getenv("GPU_COMPUTE_TYPE", "int8")
 DEVICE      = os.getenv("GPU_DEVICE", "cuda")
@@ -252,6 +260,10 @@ class Backend:
             )
             if self.nllb:
                 kwargs["target_prefix"] = [[TARGET]] * len(batch)
+            if NO_REPEAT_NGRAM:
+                kwargs["no_repeat_ngram_size"] = NO_REPEAT_NGRAM
+            if REPETITION_PENALTY != 1.0:
+                kwargs["repetition_penalty"] = REPETITION_PENALTY
             results = self.tr.translate_batch(batch, **kwargs)
             capped = [len(r.hypotheses[0]) >= limit - 1 for r in results]
             _stats["hit_cap"] += sum(capped)
@@ -259,7 +271,11 @@ class Backend:
             decoded = self.tok.batch_decode(
                 [self.tok.convert_tokens_to_ids(h) for h in hyps], skip_special_tokens=True,
             )
+            global _cap_logged
             for i, t, cp in zip(chunk, decoded, capped):
+                if cp and _cap_logged < CAP_LOG_MAX:
+                    _cap_logged += 1
+                    log.info(f"CAPPED limit={limit} src={texts[i][:80]!r} out={t[:120]!r}")
                 out[i] = _CAPPED if (cp and CAP_ACTION == "drop") else t
         return out
 
@@ -378,7 +394,7 @@ def _rates() -> dict:
 
 
 async def _process_batch(loop, backend: Backend, items: list):
-    global _gpu_busy, _wait_ema, _wait_max, _ident_logged
+    global _gpu_busy, _wait_ema, _wait_max, _ident_logged, _dt_ema
     texts = [j[0]["content"] for j in items]
     srcs = [j[2] for j in items]
     t0 = time.monotonic()
@@ -393,6 +409,7 @@ async def _process_batch(loop, backend: Backend, items: list):
         log.error(f"Ошибка перевода батча: {e}", exc_info=True)
         return
     dt = time.monotonic() - t0
+    _dt_ema = dt if not _dt_ema else 0.95 * _dt_ema + 0.05 * dt
     _gpu_busy += dt
     _stats["batches"] += 1
     _stats["batched_items"] += len(items)
@@ -570,6 +587,8 @@ async def handle_stats(request: web.Request) -> web.Response:
         "gpu_busy_pct": round(100 * _gpu_busy / max(1.0, time.monotonic() - _started), 1),
         "rate_per_sec": _rates(),
         "wait_ema_s": round(_wait_ema, 2),
+        "dt_ema_s": round(_dt_ema, 3),
+        "hit_cap_pct": round(100.0 * _stats["hit_cap"] / max(1, _stats["batched_items"]), 2),
         "wait_max_recent_s": round(_wait_max, 2),
         "identical_by_lang": dict(_ident_langs.most_common(15)),
         "by_len": {k: {"translated": v[0], "identical": v[1], "capped": v[2]} for k, v in sorted(_len_stats.items())},

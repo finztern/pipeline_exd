@@ -29,7 +29,10 @@ class FakeBackend:
 
 
 class FakeTr:
+    last_kw = {}
+
     def translate_batch(self, batch, **kw):
+        FakeTr.last_kw = dict(kw)
         # первая гипотеза «зациклилась» до лимита, остальные короткие
         lim = kw["max_decoding_length"]
         return [types.SimpleNamespace(hypotheses=[["x"] * (lim if i == 0 else 3)]) for i in range(len(batch))]
@@ -53,6 +56,15 @@ def test_backend_hit_cap():
     out = be.translate(["a b c d", "e f g", "h i j k l"], ["x"] * 3)
     assert tg._CAPPED not in out, out                                      # pass: отдаём как есть
     tg.CAP_ACTION = "drop"
+    assert "no_repeat_ngram_size" not in FakeTr.last_kw and "repetition_penalty" not in FakeTr.last_kw   # по умолчанию не передаём
+    tg.NO_REPEAT_NGRAM, tg.REPETITION_PENALTY = 3, 1.1
+    be.translate(["a b c d"], ["x"])
+    assert FakeTr.last_kw["no_repeat_ngram_size"] == 3 and FakeTr.last_kw["repetition_penalty"] == 1.1
+    tg.NO_REPEAT_NGRAM, tg.REPETITION_PENALTY = 0, 1.0
+    tg.CAP_LOG_MAX, tg._cap_logged = 2, 0
+    be.translate(["a b c d", "e f g"], ["x"] * 2)
+    assert tg._cap_logged == 1                                              # образец упёршегося в потолок записан в лог
+    tg.CAP_LOG_MAX = 0
     print("✔ hit_cap считает упёршиеся в лимит, GPU_CAP_ACTION=drop помечает их, pass оставляет")
 
 
@@ -101,7 +113,7 @@ async def main():
     assert all(g["pretranslated"].startswith("EN: ") for g in got) and all("translate_route" not in g for g in got)
     assert sum(st["identical_by_lang"].values()) == expect_same, st["identical_by_lang"]
     assert st["wait_ema_s"] >= 0 and st["wait_max_recent_s"] >= 0 and s["batches"] >= 4
-    assert st["avg_batch"] <= tg.BATCH_SIZE
+    assert st["avg_batch"] <= tg.BATCH_SIZE and st["dt_ema_s"] > 0 and st["hit_cap_pct"] >= 0
     print(f"✔ батчинг/возврат/идентичные по языкам: {st['identical_by_lang']} | wait_ema={st['wait_ema_s']}s | avg_batch={st['avg_batch']}")
     await client.close(); await up.close(); await tg._session.close()
 
