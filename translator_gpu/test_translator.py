@@ -1,0 +1,102 @@
+"""Самопроверка translator_gpu без GPU/моделей: python3 test_translator.py
+ctranslate2/transformers заменены заглушками; проверяется батчинг, счётчики и возврат в upipe."""
+import asyncio
+import os
+import sys
+import types
+
+os.environ.update({"GPU_BLOCKING_SYNC": "0", "GPU_BATCH_SIZE": "8", "GPU_MIN_BATCH": "4", "GPU_MAX_WAIT_SECONDS": "0.3",
+                   "GPU_INFLIGHT": "2", "GPU_QUEUE_SIZE": "100", "GPU_IDENT_LOG_MAX": "3", "OPUS_LANGS": "none",
+                   "NLLB_DISABLE": "1", "OPUS_FALLBACK": "fake/mul-en", "GPU_MAX_TOKENS": "50"})
+for name in ("ctranslate2", "transformers", "transformers.models", "transformers.models.m2m_100",
+             "transformers.models.m2m_100.modeling_m2m_100"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["transformers"].AutoTokenizer = object
+sys.modules["transformers.models.m2m_100"].modeling_m2m_100 = sys.modules["transformers.models.m2m_100.modeling_m2m_100"]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import time  # noqa: E402
+import aiohttp  # noqa: E402
+from aiohttp import web  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+import translator_gpu as tg  # noqa: E402
+
+
+class FakeBackend:
+    """translate(): 'SAME' -> перевод совпал с оригиналом, 'LONG' -> None (слишком длинный), остальное -> 'EN: ' + текст"""
+    def translate(self, texts, srcs):
+        time.sleep(0.05)
+        return [None if "LONG" in t else (t if "SAME" in t else "EN: " + t) for t in texts]
+
+
+class FakeTr:
+    def translate_batch(self, batch, **kw):
+        # первая гипотеза «зациклилась» до лимита, остальные короткие
+        lim = kw["max_decoding_length"]
+        return [types.SimpleNamespace(hypotheses=[["x"] * (lim if i == 0 else 3)]) for i in range(len(batch))]
+
+
+class FakeTok:
+    def encode(self, text, truncation=True, max_length=0): return list(range(len(text.split())))
+    def convert_ids_to_tokens(self, ids): return [str(i) for i in ids]
+    def convert_tokens_to_ids(self, toks): return list(range(len(toks)))
+    def batch_decode(self, ids, skip_special_tokens=True): return ["t" * max(1, len(i)) for i in ids]
+
+
+def test_backend_hit_cap():
+    be = object.__new__(tg.Backend)
+    be.nllb, be.tr, be.tok = False, FakeTr(), FakeTok()
+    before = tg._stats["hit_cap"]
+    out = be.translate(["a b c d", "e f g", "h i j k l"], ["x"] * 3)
+    assert len(out) == 3 and tg._stats["hit_cap"] - before == 1, (out, tg._stats["hit_cap"] - before)
+    print("✔ hit_cap считает гипотезы, упёршиеся в лимит декодирования")
+
+
+async def main():
+    got = []
+
+    async def upipe(request):
+        got.append(await request.json())
+        return web.Response(text="received")
+
+    up = TestServer(web.Application(client_max_size=10**7))
+    up.app.router.add_post("/", upipe)
+    await up.start_server()
+    tg.UPIPE_URL = f"http://127.0.0.1:{up.port}/"
+    tg._queue = asyncio.Queue(maxsize=tg.QUEUE_SIZE)
+    tg._session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=tg.SEND_CONCURRENCY))
+    be = FakeBackend()
+    tg._backends[tg.OPUS_FALLBACK] = be
+    tg._ready = True
+    asyncio.create_task(tg._worker())
+
+    app = web.Application()
+    app.router.add_post("/", tg.handle_translate)
+    app.router.add_get("/stats", tg.handle_stats)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    for i in range(40):
+        txt = "SAME text %d" % i if i % 5 == 0 else ("LONG text %d" % i if i % 7 == 0 else "hola mundo %d" % i)
+        r = await client.post("/", json={"detected_lang": "es" if i % 2 else "tl", "content": txt, "external_id": f"t1_{i}"})
+        assert r.status == 202, await r.text()
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        if tg._queue.empty() and not tg._bucket_items and tg._stats["batches"] and len(got) >= 28:
+            break
+    await asyncio.sleep(0.3)
+    st = await (await client.get("/stats")).json()
+    s = st["stats"]
+    expect_same = len([i for i in range(40) if i % 5 == 0])
+    expect_long = len([i for i in range(40) if i % 5 and i % 7 == 0])
+    assert s["identical"] == expect_same and s["too_long"] == expect_long, s
+    assert s["translated"] == 40 - expect_same - expect_long and s["returned"] == s["translated"] == len(got), (s, len(got))
+    assert all(g["pretranslated"].startswith("EN: ") for g in got) and all("translate_route" not in g for g in got)
+    assert sum(st["identical_by_lang"].values()) == expect_same, st["identical_by_lang"]
+    assert st["wait_ema_s"] >= 0 and st["wait_max_recent_s"] >= 0 and s["batches"] >= 4
+    assert st["avg_batch"] <= tg.BATCH_SIZE
+    print(f"✔ батчинг/возврат/идентичные по языкам: {st['identical_by_lang']} | wait_ema={st['wait_ema_s']}s | avg_batch={st['avg_batch']}")
+    await client.close(); await up.close(); await tg._session.close()
+
+
+test_backend_hit_cap()
+asyncio.run(main())
+print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ")

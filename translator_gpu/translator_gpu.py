@@ -48,6 +48,9 @@ MAX_TOKENS  = int(os.getenv("GPU_MAX_TOKENS", "150"))
 DECODE_RATIO = float(os.getenv("GPU_DECODE_RATIO", "2.0"))
 DECODE_PAD  = int(os.getenv("GPU_DECODE_PAD", "16"))
 SEND_RETRIES = max(1, int(os.getenv("GPU_SEND_RETRIES", "4")))
+SEND_CONCURRENCY = max(1, int(os.getenv("GPU_SEND_CONCURRENCY", "20")))   # одновременных POST обратно в upipe
+# Диагностика: сколько «идентичных» переводов (перевод == оригинал) вывести в лог с языком и началом текста; 0 = выключено
+IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
 NLLB_ONLY   = {x.strip().lower() for x in os.getenv("NLLB_ONLY", "").split(",") if x.strip()}
 COMPUTE     = os.getenv("GPU_COMPUTE_TYPE", "int8")
 DEVICE      = os.getenv("GPU_DEVICE", "cuda")
@@ -143,11 +146,17 @@ _lang_counts: Counter = Counter()
 _done_ts: deque = deque()
 RATE_WINDOWS = {"10m": 600, "30m": 1800, "60m": 3600}
 _bucket_items = 0  # сколько текстов сейчас лежит в buckets воркера
+_ident_langs: Counter = Counter()   # языки, на которых перевод совпал с оригиналом (потраченное впустую время GPU)
+_ident_logged = 0
+_wait_ema = 0.0     # скользящее среднее ожидания элемента в очереди переводчика до старта его батча, с
+_wait_max = 0.0     # максимум ожидания за последние ~100 батчей, с
+_wait_recent: deque = deque(maxlen=100)
 _stats = {
     "received": 0, "translated": 0, "returned": 0, "identical": 0,
     "unsupported": 0, "rejected_busy": 0, "errors": 0, "send_errors": 0,
     "batches": 0, "batched_items": 0, "too_long": 0, "mul_routed": 0, "mul_identical_passed": 0,
     "send_retries": 0,
+    "hit_cap": 0,
 }
 
 
@@ -229,6 +238,7 @@ class Backend:
             if self.nllb:
                 kwargs["target_prefix"] = [[TARGET]] * len(batch)
             results = self.tr.translate_batch(batch, **kwargs)
+            _stats["hit_cap"] += sum(1 for r in results if len(r.hypotheses[0]) >= limit - 1)
             hyps = [r.hypotheses[0][1:] if self.nllb else r.hypotheses[0] for r in results]
             decoded = self.tok.batch_decode(
                 [self.tok.convert_tokens_to_ids(h) for h in hyps], skip_special_tokens=True,
@@ -352,10 +362,14 @@ def _rates() -> dict:
 
 
 async def _process_batch(loop, backend: Backend, items: list):
-    global _gpu_busy
+    global _gpu_busy, _wait_ema, _wait_max, _ident_logged
     texts = [j[0]["content"] for j in items]
     srcs = [j[2] for j in items]
     t0 = time.monotonic()
+    waits = [t0 - j[3] for j in items]
+    _wait_recent.append(max(waits))
+    _wait_ema = 0.9 * _wait_ema + 0.1 * (sum(waits) / len(waits))
+    _wait_max = max(_wait_recent)
     try:
         outs = await loop.run_in_executor(_pool, backend.translate, texts, srcs)
     except Exception as e:
@@ -368,7 +382,7 @@ async def _process_batch(loop, backend: Backend, items: list):
     _stats["batched_items"] += len(items)
 
     sent = 0
-    for (item, _, _), out in zip(items, outs):
+    for (item, _, _, _), out in zip(items, outs):
         if out is None:
             _stats["too_long"] += 1
             continue
@@ -379,6 +393,11 @@ async def _process_batch(loop, backend: Backend, items: list):
             # гайд Exorde: не-английский элемент с translated_content == raw_content штрафуется («laziness»), а язык
             # здесь — лишь догадка детектора. Поэтому по умолчанию такие элементы отбрасываем.
             _stats["identical"] += 1
+            _lg = str(item.get("detected_lang", "")).lower()
+            _ident_langs[_lg] += 1
+            if _ident_logged < IDENT_LOG_MAX:
+                _ident_logged += 1
+                log.info(f"IDENT lang={_lg} route={item.get('translate_route', '-')} text={item['content'][:100]!r}")
             continue
         if same:
             _stats["mul_identical_passed"] += 1
@@ -390,7 +409,7 @@ async def _process_batch(loop, backend: Backend, items: list):
         sent += 1
     _record_done(sent)
     if dt > 0.5 or _stats["batches"] % 200 == 0:
-        log.info(f"batch={len(items)} ok={sent} {dt:.2f}s ({len(items) / max(dt, 1e-3):.1f}/s) q={_queue.qsize()} backlog={_queue.qsize() + _bucket_items} batches={_stats['batches']}")
+        log.info(f"batch={len(items)} ok={sent} {dt:.2f}s ({len(items) / max(dt, 1e-3):.1f}/s) q={_queue.qsize()} backlog={_queue.qsize() + _bucket_items} wait_max={max(waits):.1f}s wait_avg={sum(waits) / len(waits):.1f}s batches={_stats['batches']}")
 
 
 async def _worker():
@@ -492,7 +511,7 @@ async def handle_translate(request: web.Request) -> web.Response:
     if item.get("translate_route") == "mul":
         _stats["mul_routed"] += 1
     _save_sample(lang, item["content"])
-    _queue.put_nowait((item, route[0], route[1]))
+    _queue.put_nowait((item, route[0], route[1], time.monotonic()))
     return web.Response(status=202, text="accepted")
 
 
@@ -527,6 +546,9 @@ async def handle_stats(request: web.Request) -> web.Response:
         "gpu_busy_s": round(_gpu_busy, 2),
         "gpu_busy_pct": round(100 * _gpu_busy / max(1.0, time.monotonic() - _started), 1),
         "rate_per_sec": _rates(),
+        "wait_ema_s": round(_wait_ema, 2),
+        "wait_max_recent_s": round(_wait_max, 2),
+        "identical_by_lang": dict(_ident_langs.most_common(15)),
         "stats": _stats,
         "languages": dict(_lang_counts.most_common()),
     })
@@ -552,7 +574,7 @@ async def _init():
     if SAMPLE_PATH and os.path.isfile(SAMPLE_PATH):
         with open(SAMPLE_PATH, encoding="utf-8") as f:
             _sample_n = sum(1 for _ in f)
-    _session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, keepalive_timeout=60))
+    _session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=SEND_CONCURRENCY, keepalive_timeout=60))
     try:
         await loop.run_in_executor(None, _load)
         await loop.run_in_executor(None, _log_vram)
