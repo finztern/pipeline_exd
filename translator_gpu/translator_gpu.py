@@ -100,6 +100,16 @@ SAMPLE_PATH = os.getenv("GPU_SAMPLE_PATH", "").strip()
 SAMPLE_MAX  = int(os.getenv("GPU_SAMPLE_MAX", "5000"))
 
 
+# У OPUS-MT нет отдельных моделей для вариантов китайского (opus-mt-zh-tw-en не существует) — есть одна opus-mt-zh-en.
+# Collector присылает "zh" (упрощённый) и "zt" (традиционный), в OPUS_LANGS пишут и zh-cn/zh-tw: всё сводим к "zh".
+_OPUS_ALIAS = {"zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "zt": "zh"}
+
+
+def _opus_code(code: str) -> str:
+    code = code.strip().lower()
+    return _OPUS_ALIAS.get(code, code)
+
+
 def _opus_map() -> dict:
     raw = os.getenv("OPUS_MODELS", "").strip()
     if raw:
@@ -107,7 +117,7 @@ def _opus_map() -> dict:
     explicit = os.getenv("OPUS_LANGS", "").strip()
     if explicit.lower() in ("none", "off", "-"):
         return {}
-    langs =[l.strip() for l in (explicit or OPUS_LANGS).split(",") if l.strip()]
+    langs = list(dict.fromkeys(_opus_code(l) for l in (explicit or OPUS_LANGS).split(",") if l.strip()))
     if not explicit:
         langs += [l for l in [*GROUPS, "pt", "ro"] if l not in langs]
     m = {}
@@ -301,11 +311,12 @@ def _candidates(lang: str) -> list:
         return [(OPUS_FALLBACK, False, "")] if OPUS_FALLBACK else []
     base = lang.split("-")[0]
     code = FLORES.get(lang) or FLORES.get(base)
+    ob = _opus_code(lang) if _opus_code(lang) in OPUS_MODELS else _opus_code(base)    # zt / zh-tw -> zh
     out = []
     if lang not in NLLB_ONLY and base not in NLLB_ONLY:
-        if base in OPUS_MODELS:
-            out.append((OPUS_MODELS[base], False, ""))
-        if OPUS_FALLBACK and (code or base in OPUS_MODELS):
+        if ob in OPUS_MODELS:
+            out.append((OPUS_MODELS[ob], False, ""))
+        if OPUS_FALLBACK and (code or ob in OPUS_MODELS):
             out.append((OPUS_FALLBACK, False, ""))
     if code and not NLLB_OFF:
         out.append((NLLB_NAME, True, code))

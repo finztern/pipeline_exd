@@ -68,6 +68,22 @@ def test_backend_hit_cap():
     print("✔ hit_cap считает упёршиеся в лимит, GPU_CAP_ACTION=drop помечает их, pass оставляет")
 
 
+def test_zh_aliases():
+    old_env, old_models = os.environ.get("OPUS_LANGS"), tg.OPUS_MODELS
+    os.environ["OPUS_LANGS"] = "ko,id,ja,zh-tw,zh-cn,pt,es,vi,ru,tl"
+    tg.OPUS_MODELS = tg._opus_map()
+    m = tg.OPUS_MODELS
+    assert "zh-tw" not in m and "zh-cn" not in m and m["zh"] == "Helsinki-NLP/opus-mt-zh-en", m
+    assert m["pt"] == tg.ROMANCE and m["ko"] == "Helsinki-NLP/opus-mt-ko-en" and len(m) == 9, m   # zh один раз
+    for lg in ("zh", "zt", "zh-cn", "zh-tw"):
+        assert tg._candidates(lg)[0] == ("Helsinki-NLP/opus-mt-zh-en", False, ""), (lg, tg._candidates(lg))
+    assert tg._candidates("ko")[0][0] == "Helsinki-NLP/opus-mt-ko-en"
+    assert tg._candidates("de")[0][0] == tg.OPUS_FALLBACK                      # языки вне списка — как раньше (mul-en)
+    os.environ["OPUS_LANGS"] = old_env or "none"
+    tg.OPUS_MODELS = old_models
+    print("✔ zh-cn/zh-tw/zt сводятся к одной модели opus-mt-zh-en; pt -> ROMANCE; остальные языки — mul-en")
+
+
 async def main():
     got = []
 
@@ -142,5 +158,6 @@ async def main():
 
 
 test_backend_hit_cap()
+test_zh_aliases()
 asyncio.run(main())
 print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ")
