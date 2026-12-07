@@ -114,6 +114,29 @@ async def main():
     assert sum(st["identical_by_lang"].values()) == expect_same, st["identical_by_lang"]
     assert st["wait_ema_s"] >= 0 and st["wait_max_recent_s"] >= 0 and s["batches"] >= 4
     assert st["avg_batch"] <= tg.BATCH_SIZE and st["dt_ema_s"] > 0 and st["hit_cap_pct"] >= 0
+    # очистка эмодзи, перевод пустого после очистки не запрашивается, одинаковые тексты переводятся один раз
+    s0 = dict(tg._stats); n0 = len(got); calls = []
+    orig = be.translate
+    be.translate = lambda texts, srcs: (calls.append(list(texts)), orig(texts, srcs))[1]
+    extra = ["dup mensaje igual"] * 3 + ["😭😭😭 🙏", "hola 😊 amigo ♪"]
+    for k, txt in enumerate(extra):
+        r = await client.post("/", json={"detected_lang": "id", "content": txt, "external_id": f"t1_x{k}"})
+        assert r.status == 202
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        if len(got) >= n0 + 4:
+            break
+    await asyncio.sleep(0.2)
+    s1 = tg._stats
+    assert s1["dup_saved"] - s0["dup_saved"] == 2, (s1["dup_saved"], s0["dup_saved"])
+    assert s1["empty_after_clean"] - s0["empty_after_clean"] == 1
+    assert s1["emoji_stripped"] - s0["emoji_stripped"] == 2
+    new = got[n0:]
+    assert sorted(g["pretranslated"] for g in new) == sorted(["EN: dup mensaje igual"] * 3 + ["EN: hola amigo"]), new
+    sent_texts = [t for c in calls for t in c]
+    assert sent_texts.count("dup mensaje igual") == 1 and all("😊" not in t and "😭" not in t for t in sent_texts), sent_texts
+    be.translate = orig
+    print(f"✔ эмодзи убираются, пустое после очистки не переводится, дубликаты переводятся один раз")
     print(f"✔ батчинг/возврат/идентичные по языкам: {st['identical_by_lang']} | wait_ema={st['wait_ema_s']}s | avg_batch={st['avg_batch']}")
     await client.close(); await up.close(); await tg._session.close()
 

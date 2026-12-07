@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import faulthandler
 import shutil
 import subprocess
@@ -55,6 +56,16 @@ IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
 # drop (по умолчанию) — отбросить элемент; pass — отправить как есть (прежнее поведение)
 CAP_ACTION = os.getenv("GPU_CAP_ACTION", "drop").strip().lower()
 _CAPPED = "\x00capped\x00"
+_EMPTY = "\x00empty\x00"
+# Эмодзи и символы (♪ ☺ 😭 🙏 …) ломают OPUS-MT: модель зацикливается на ". . ." и "♪ ♪ ♪". Перед переводом убираем их
+# (в переводе их нет; оригинал в raw_content не меняется). Текст без букв/цифр после очистки не переводится.
+STRIP_EMOJI = os.getenv("GPU_STRIP_EMOJI", "1").strip().lower() in ("1", "true", "yes", "on")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U00002190-\U000021FF\U00002300-\U000023FF\U00002600-\U000027BF"
+                       "\U00002B00-\U00002BFF\U0000FE00-\U0000FE0F\U0000200D\U000E0020-\U000E007F]")
+
+
+def _clean(t: str) -> str:
+    return re.sub(r"\s+", " ", _EMOJI_RE.sub(" ", t)).strip()
 # Борьба с зацикливанием декодера (эксперимент, по умолчанию выключено): запрет повтора n-грамм и штраф за повтор.
 # Передаются в CTranslate2 translate_batch только если заданы. Оценка — по /stats: hit_cap_pct и dt_ema_s.
 NO_REPEAT_NGRAM = max(0, int(os.getenv("GPU_NO_REPEAT_NGRAM", "0")))
@@ -169,6 +180,7 @@ def _len_bucket(n: int) -> str:
     return "80+"
 
 
+_capped_langs: Counter = Counter()   # языки, на которых вывод зациклился (модель не умеет язык или ломается на нём)
 _ident_langs: Counter = Counter()   # языки, на которых перевод совпал с оригиналом (потраченное впустую время GPU)
 _ident_logged = 0
 _wait_ema = 0.0     # скользящее среднее ожидания элемента в очереди переводчика до старта его батча, с
@@ -180,6 +192,9 @@ _stats = {
     "batches": 0, "batched_items": 0, "too_long": 0, "mul_routed": 0, "mul_identical_passed": 0,
     "send_retries": 0,
     "hit_cap": 0,
+    "emoji_stripped": 0,
+    "empty_after_clean": 0,
+    "dup_saved": 0,
 }
 
 
@@ -395,7 +410,10 @@ def _rates() -> dict:
 
 async def _process_batch(loop, backend: Backend, items: list):
     global _gpu_busy, _wait_ema, _wait_max, _ident_logged, _dt_ema
-    texts = [j[0]["content"] for j in items]
+    raw_texts = [j[0]["content"] for j in items]
+    texts = [_clean(t) for t in raw_texts] if STRIP_EMOJI else raw_texts
+    if STRIP_EMOJI:
+        _stats["emoji_stripped"] += sum(1 for a, b in zip(texts, raw_texts) if a != b.strip())
     srcs = [j[2] for j in items]
     t0 = time.monotonic()
     waits = [t0 - j[3] for j in items]
@@ -403,7 +421,19 @@ async def _process_batch(loop, backend: Backend, items: list):
     _wait_ema = 0.9 * _wait_ema + 0.1 * (sum(waits) / len(waits))
     _wait_max = max(_wait_recent)
     try:
-        outs = await loop.run_in_executor(_pool, backend.translate, texts, srcs)
+        # без букв/цифр после очистки переводить нечего; одинаковые тексты (боты, спам) переводим один раз
+        live = [i for i, t in enumerate(texts) if any(ch.isalnum() for ch in t)]
+        pos, u_texts, u_srcs, where = {}, [], [], {}
+        for i in live:
+            k = (texts[i], srcs[i])
+            if k not in pos:
+                pos[k] = len(u_texts)
+                u_texts.append(texts[i])
+                u_srcs.append(srcs[i])
+            where[i] = pos[k]
+        _stats["dup_saved"] += len(live) - len(u_texts)
+        u_outs = await loop.run_in_executor(_pool, backend.translate, u_texts, u_srcs) if u_texts else []
+        outs = [u_outs[where[i]] if i in where else _EMPTY for i in range(len(items))]
     except Exception as e:
         _stats["errors"] += len(items)
         log.error(f"Ошибка перевода батча: {e}", exc_info=True)
@@ -419,13 +449,17 @@ async def _process_batch(loop, backend: Backend, items: list):
         if out is None:
             _stats["too_long"] += 1
             continue
+        if out == _EMPTY:
+            _stats["empty_after_clean"] += 1
+            continue
         _b = _len_stats.setdefault(_len_bucket(len(item["content"])), [0, 0, 0])
         if out == _CAPPED:
             _stats["capped_dropped"] = _stats.get("capped_dropped", 0) + 1
             _b[2] += 1
+            _capped_langs[str(item.get("detected_lang", "")).lower()] += 1
             continue
         out = out.strip()
-        same = out == item["content"].strip()
+        same = out == item["content"].strip() or (STRIP_EMOJI and out == _clean(item["content"]))
         mul = item.get("translate_route") == "mul"
         if not out or (same and (not mul or MUL_IDENTICAL_ACTION != "pass")):
             # гайд Exorde: не-английский элемент с translated_content == raw_content штрафуется («laziness»), а язык
@@ -591,6 +625,7 @@ async def handle_stats(request: web.Request) -> web.Response:
         "hit_cap_pct": round(100.0 * _stats["hit_cap"] / max(1, _stats["batched_items"]), 2),
         "wait_max_recent_s": round(_wait_max, 2),
         "identical_by_lang": dict(_ident_langs.most_common(15)),
+        "capped_by_lang": dict(_capped_langs.most_common(15)),
         "by_len": {k: {"translated": v[0], "identical": v[1], "capped": v[2]} for k, v in sorted(_len_stats.items())},
         "stats": _stats,
         "languages": dict(_lang_counts.most_common()),
