@@ -55,6 +55,17 @@ IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
 # Что делать с переводом, упёршимся в потолок длины (почти наверняка зацикливание/галлюцинация, а не перевод):
 # drop (по умолчанию) — отбросить элемент; pass — отправить как есть (прежнее поведение)
 CAP_ACTION = os.getenv("GPU_CAP_ACTION", "drop").strip().lower()
+# «Перевод» совпал с оригиналом (после очистки эмодзи): текст — английский или не требует перевода, а язык детектора был
+# догадкой. drop (по умолчанию) — отбросить; english — вернуть как английский элемент (language=en, translated_content ==
+# raw_content), если текст латиницей, с гласной и не набран заглавными (коды вроде "SM-SITJF2" не спасаются).
+IDENTICAL_ACTION = os.getenv("GPU_IDENTICAL_ACTION", "drop").strip().lower()
+_VOWELS = frozenset("aeiouAEIOU")
+
+
+def _rescuable_english(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return (len(letters) >= 3 and all(ord(ch) < 0x250 for ch in letters)
+            and any(ch in _VOWELS for ch in letters) and not all(ch.isupper() for ch in letters))
 _CAPPED = "\x00capped\x00"
 _EMPTY = "\x00empty\x00"
 # Эмодзи и символы (♪ ☺ 😭 🙏 …) ломают OPUS-MT: модель зацикливается на ". . ." и "♪ ♪ ♪". Перед переводом убираем их
@@ -205,6 +216,7 @@ _stats = {
     "emoji_stripped": 0,
     "empty_after_clean": 0,
     "dup_saved": 0,
+    "identical_rescued_en": 0,
 }
 
 
@@ -482,6 +494,14 @@ async def _process_batch(loop, backend: Backend, items: list):
             if _ident_logged < IDENT_LOG_MAX:
                 _ident_logged += 1
                 log.info(f"IDENT lang={_lg} route={item.get('translate_route', '-')} text={item['content'][:100]!r}")
+            if out and same and IDENTICAL_ACTION == "english" and _rescuable_english(item["content"]):
+                _stats["identical_rescued_en"] += 1
+                en_item = dict(item)
+                en_item["detected_lang"] = "en"
+                task = asyncio.create_task(_send_back(en_item, item["content"]))
+                _bg.add(task)
+                task.add_done_callback(_bg.discard)
+                sent += 1
             continue
         if same:
             _stats["mul_identical_passed"] += 1

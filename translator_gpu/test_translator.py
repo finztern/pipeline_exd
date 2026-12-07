@@ -152,6 +152,24 @@ async def main():
     sent_texts = [t for c in calls for t in c]
     assert sent_texts.count("dup mensaje igual") == 1 and all("😊" not in t and "😭" not in t for t in sent_texts), sent_texts
     be.translate = orig
+    # GPU_IDENTICAL_ACTION=english: латиница с гласной возвращается как английский, остальное отбрасывается
+    n1 = len(got); r0 = tg._stats["identical_rescued_en"]
+    tg.IDENTICAL_ACTION = "english"
+    for k, txt in enumerate(["SAME english phrase 😍", "SAME 한국어 문장", "SAME XQZ", "SAME sweet"]):
+        r = await client.post("/", json={"detected_lang": "so", "content": txt, "external_id": f"t1_e{k}", "links_suffix": " -- https://a.com"})
+        assert r.status == 202
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        if len(got) >= n1 + 2:
+            break
+    await asyncio.sleep(0.3)
+    tg.IDENTICAL_ACTION = "drop"
+    assert len(got) == n1 + 2 and tg._stats["identical_rescued_en"] - r0 == 2, (len(got) - n1, tg._stats["identical_rescued_en"] - r0)
+    rescued = got[n1:]
+    assert all(g["detected_lang"] == "en" and g["pretranslated"] == g["content"] for g in rescued), rescued
+    assert sorted(g["content"] for g in rescued) == ["SAME english phrase 😍", "SAME sweet"], rescued
+    assert tg._rescuable_english("Kindly dm me") and not tg._rescuable_english("SM-SITJF2") and not tg._rescuable_english("네 선생님")
+    print("✔ GPU_IDENTICAL_ACTION=english возвращает латиницу как английский, коды и не-латиницу отбрасывает")
     print(f"✔ эмодзи убираются, пустое после очистки не переводится, дубликаты переводятся один раз")
     print(f"✔ батчинг/возврат/идентичные по языкам: {st['identical_by_lang']} | wait_ema={st['wait_ema_s']}s | avg_batch={st['avg_batch']}")
     await client.close(); await up.close(); await tg._session.close()
