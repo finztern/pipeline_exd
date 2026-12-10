@@ -68,6 +68,41 @@ def _rescuable_english(text: str) -> bool:
             and any(ch in _VOWELS for ch in letters) and not all(ch.isupper() for ch in letters))
 _CAPPED = "\x00capped\x00"
 _EMPTY = "\x00empty\x00"
+# Второй шанс для упёршихся в потолок (зацикливание, GPU_CAP_ACTION=drop): тот же текст без «шума» (~, ㅋㅋ, растянутые
+# буквы) и декодирование с запретом повторов n-грамм и штрафом за повтор. Такие элементы иначе отбрасываются, поэтому
+# ничего не теряем: пробуем вернуть. Итоговый результат принимается только если вывод закончился до потолка.
+RETRY_CAPPED = os.getenv("GPU_RETRY_CAPPED", "1").strip().lower() in ("1", "true", "yes", "on")
+RETRY_NGRAM = max(0, int(os.getenv("GPU_RETRY_NGRAM", "3")))
+RETRY_PENALTY = float(os.getenv("GPU_RETRY_PENALTY", "1.2"))
+RETRY_BEAM = max(1, int(os.getenv("GPU_RETRY_BEAM", "2")))
+RETRY_RATIO = float(os.getenv("GPU_RETRY_RATIO", "1.6"))
+RETRY_PAD = int(os.getenv("GPU_RETRY_PAD", "8"))
+_TILDE_RE = re.compile(r"[~〜～]+")
+_JAMO_RE = re.compile(r"[\u3130-\u318F]+")          # ㅋㅋ ㅎㅎ ㅠㅠ — смех/плач, на них модель ломается
+_REPEAT_RE = re.compile(r"(.)\1{3,}")                # "이이이이이" -> "이이이", "!!!!!!" -> "!!!"
+
+
+def _norm_retry(t: str) -> str:
+    t = _REPEAT_RE.sub(r"\1\1\1", _JAMO_RE.sub(" ", _TILDE_RE.sub(" ", t)))
+    return re.sub(r"\s+", " ", t).strip()
+
+
+class RetryView:
+    """Тот же backend, но повторная попытка: нормализованный текст + «антизацикливающее» декодирование."""
+
+    def __init__(self, base):
+        self.base = base
+
+    def translate(self, texts: list, srcs: list) -> list:
+        return self.base.translate([_norm_retry(t) for t in texts], srcs, retry=True)
+
+
+def _retry_view(backend):
+    v = getattr(backend, "_retry_view_obj", None)
+    if v is None:
+        v = RetryView(backend)
+        backend._retry_view_obj = v
+    return v
 # Эмодзи и символы (♪ ☺ 😭 🙏 …) ломают OPUS-MT: модель зацикливается на ". . ." и "♪ ♪ ♪". Перед переводом убираем их
 # (в переводе их нет; оригинал в raw_content не меняется). Текст без букв/цифр после очистки не переводится.
 STRIP_EMOJI = os.getenv("GPU_STRIP_EMOJI", "1").strip().lower() in ("1", "true", "yes", "on")
@@ -217,6 +252,11 @@ _stats = {
     "empty_after_clean": 0,
     "dup_saved": 0,
     "identical_rescued_en": 0,
+    "capped_retried": 0,
+    "retry_ok": 0,
+    "retry_failed": 0,
+    "retry_capped": 0,
+    "retry_overflow": 0,
 }
 
 
@@ -285,15 +325,17 @@ class Backend:
         if cur:
             yield cur
 
-    def translate(self, texts: list, srcs: list) -> list:
+    def translate(self, texts: list, srcs: list, retry: bool = False) -> list:
         toks = [self._encode(t, s) for t, s in zip(texts, srcs)]
         order = sorted((i for i in range(len(toks)) if toks[i] is not None), key=lambda i: len(toks[i]))
         out = [None if t is None else "" for t in toks]
         for chunk in self._chunks(order, toks):
             batch = [toks[i] for i in chunk]
-            limit = min(MAX_TOKENS, int(len(batch[-1]) * DECODE_RATIO) + DECODE_PAD)
+            ratio, pad = (RETRY_RATIO, RETRY_PAD) if retry else (DECODE_RATIO, DECODE_PAD)
+            limit = min(MAX_TOKENS, int(len(batch[-1]) * ratio) + pad)
             kwargs = dict(
-                beam_size=BEAM, max_batch_size=len(batch), max_decoding_length=limit, return_scores=False,
+                beam_size=RETRY_BEAM if retry else BEAM, max_batch_size=len(batch), max_decoding_length=limit,
+                return_scores=False,
             )
             if self.nllb:
                 kwargs["target_prefix"] = [[TARGET]] * len(batch)
@@ -301,16 +343,21 @@ class Backend:
                 kwargs["no_repeat_ngram_size"] = NO_REPEAT_NGRAM
             if REPETITION_PENALTY != 1.0:
                 kwargs["repetition_penalty"] = REPETITION_PENALTY
+            if retry:
+                if RETRY_NGRAM:
+                    kwargs["no_repeat_ngram_size"] = RETRY_NGRAM
+                if RETRY_PENALTY != 1.0:
+                    kwargs["repetition_penalty"] = RETRY_PENALTY
             results = self.tr.translate_batch(batch, **kwargs)
             capped = [len(r.hypotheses[0]) >= limit - 1 for r in results]
-            _stats["hit_cap"] += sum(capped)
+            _stats["retry_capped" if retry else "hit_cap"] += sum(capped)
             hyps = [r.hypotheses[0][1:] if self.nllb else r.hypotheses[0] for r in results]
             decoded = self.tok.batch_decode(
                 [self.tok.convert_tokens_to_ids(h) for h in hyps], skip_special_tokens=True,
             )
             global _cap_logged
             for i, t, cp in zip(chunk, decoded, capped):
-                if cp and _cap_logged < CAP_LOG_MAX:
+                if cp and not retry and _cap_logged < CAP_LOG_MAX:
                     _cap_logged += 1
                     log.info(f"CAPPED limit={limit} src={texts[i][:80]!r} out={t[:120]!r}")
                 out[i] = _CAPPED if (cp and CAP_ACTION == "drop") else t
@@ -468,7 +515,7 @@ async def _process_batch(loop, backend: Backend, items: list):
     _stats["batched_items"] += len(items)
 
     sent = 0
-    for (item, _, _, _), out in zip(items, outs):
+    for (item, be0, src0, _), out in zip(items, outs):
         if out is None:
             _stats["too_long"] += 1
             continue
@@ -477,9 +524,19 @@ async def _process_batch(loop, backend: Backend, items: list):
             continue
         _b = _len_stats.setdefault(_len_bucket(len(item["content"])), [0, 0, 0])
         if out == _CAPPED:
+            if isinstance(backend, RetryView):
+                _stats["retry_failed"] += 1                      # и со второй попытки зациклилось: отбрасываем окончательно
+            else:
+                _b[2] += 1
+                _capped_langs[str(item.get("detected_lang", "")).lower()] += 1
+                if RETRY_CAPPED:
+                    try:
+                        _queue.put_nowait((item, _retry_view(be0), src0, time.monotonic()))
+                        _stats["capped_retried"] += 1
+                        continue
+                    except asyncio.QueueFull:
+                        _stats["retry_overflow"] += 1
             _stats["capped_dropped"] = _stats.get("capped_dropped", 0) + 1
-            _b[2] += 1
-            _capped_langs[str(item.get("detected_lang", "")).lower()] += 1
             continue
         out = out.strip()
         same = out == item["content"].strip() or (STRIP_EMOJI and out == _clean(item["content"]))
@@ -506,6 +563,8 @@ async def _process_batch(loop, backend: Backend, items: list):
         if same:
             _stats["mul_identical_passed"] += 1
         _stats["translated"] += 1
+        if isinstance(backend, RetryView):
+            _stats["retry_ok"] += 1
         _b[0] += 1
         _lang_counts[str(item.get("detected_lang", "")).lower()] += 1
         task = asyncio.create_task(_send_back(item, out))

@@ -23,9 +23,20 @@ import translator_gpu as tg  # noqa: E402
 
 class FakeBackend:
     """translate(): 'SAME' -> перевод совпал с оригиналом, 'LONG' -> None (слишком длинный), остальное -> 'EN: ' + текст"""
-    def translate(self, texts, srcs):
+    def translate(self, texts, srcs, retry=False):
         time.sleep(0.05)
-        return [None if "LONG" in t else (tg._CAPPED if "CAP" in t else (t if "SAME" in t else "EN: " + t)) for t in texts]
+        self.calls = getattr(self, "calls", []) + [(list(texts), retry)]
+        res = []
+        for t in texts:
+            if "LONG" in t:
+                res.append(None)
+            elif "RECOVER" in t:
+                res.append("EN: " + t if retry else tg._CAPPED)
+            elif "CAP" in t:
+                res.append(tg._CAPPED)
+            else:
+                res.append(t if "SAME" in t else "EN: " + t)
+        return res
 
 
 class FakeTr:
@@ -65,7 +76,26 @@ def test_backend_hit_cap():
     be.translate(["a b c d", "e f g"], ["x"] * 2)
     assert tg._cap_logged == 1                                              # образец упёршегося в потолок записан в лог
     tg.CAP_LOG_MAX = 0
+    hc, rc = tg._stats["hit_cap"], tg._stats["retry_capped"]
+    be.translate(["a b c d", "e f g"], ["x"] * 2, retry=True)
+    kw = FakeTr.last_kw
+    assert kw["no_repeat_ngram_size"] == 3 and kw["repetition_penalty"] == 1.2 and kw["beam_size"] == 2, kw
+    assert tg._stats["hit_cap"] == hc and tg._stats["retry_capped"] - rc == 1          # повторная попытка считается отдельно
+    assert kw["max_decoding_length"] == min(tg.MAX_TOKENS, int(2 * 1.6) + 8) or kw["max_decoding_length"] <= 14
     print("✔ hit_cap считает упёршиеся в лимит, GPU_CAP_ACTION=drop помечает их, pass оставляет")
+
+
+def test_norm_retry():
+    n = tg._norm_retry
+    assert n("웅~넘 고마워") == "웅 넘 고마워"
+    assert n("화이티이이이이이이잉~~~~~") == "화이티이이이잉"        # 6 одинаковых подряд -> 3, тильды убраны
+    assert n("ㅋㅋㅋ 굿모닝 ㅎㅎ") == "굿모닝"
+    assert n("wow!!!!!!! so....... good") == "wow!!! so... good"
+    assert n("Hello world") == "Hello world"
+    v1, v2 = tg._retry_view(FakeBackend()), None
+    assert isinstance(v1, tg.RetryView)
+    be = FakeBackend(); assert tg._retry_view(be) is tg._retry_view(be)
+    print("✔ нормализация для повторной попытки (тильды, ㅋㅋ, растянутые буквы)")
 
 
 def test_zh_aliases():
@@ -130,6 +160,21 @@ async def main():
     assert sum(st["identical_by_lang"].values()) == expect_same, st["identical_by_lang"]
     assert st["wait_ema_s"] >= 0 and st["wait_max_recent_s"] >= 0 and s["batches"] >= 4
     assert st["avg_batch"] <= tg.BATCH_SIZE and st["dt_ema_s"] > 0 and st["hit_cap_pct"] >= 0
+    # второй шанс: RECOVER возвращается переводом, CAP со второй попытки тоже зацикливается и отбрасывается
+    n2 = len(got); rs0 = {k: tg._stats[k] for k in ("capped_retried", "retry_ok", "retry_failed", "capped_dropped", "translated")}
+    for k, txt in enumerate(["RECOVER ~~~ ㅋㅋ text", "CAP again text"]):
+        r = await client.post("/", json={"detected_lang": "ko", "content": txt, "external_id": f"t1_r{k}"})
+        assert r.status == 202
+    for _ in range(80):
+        await asyncio.sleep(0.1)
+        if len(got) >= n2 + 1 and tg._stats["retry_failed"] - rs0["retry_failed"] >= 1:
+            break
+    await asyncio.sleep(0.3)
+    d = {k: tg._stats[k] - rs0[k] for k in rs0}
+    assert d == {"capped_retried": 2, "retry_ok": 1, "retry_failed": 1, "capped_dropped": 1, "translated": 1}, d
+    assert [g["pretranslated"] for g in got[n2:]] == ["EN: RECOVER text"], got[n2:]      # вернули нормализованный перевод
+    assert any(retry and "RECOVER text" in texts for texts, retry in be.calls), be.calls
+    print("✔ второй шанс: нормализованный текст переведён заново (retry_ok), безнадёжный отброшен (retry_failed)")
     # очистка эмодзи, перевод пустого после очистки не запрашивается, одинаковые тексты переводятся один раз
     s0 = dict(tg._stats); n0 = len(got); calls = []
     orig = be.translate
@@ -177,5 +222,6 @@ async def main():
 
 test_backend_hit_cap()
 test_zh_aliases()
+test_norm_retry()
 asyncio.run(main())
 print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ")
