@@ -31,6 +31,16 @@ MAX_RETRIES         = max(1, int(os.getenv("UPLOAD_MAX_RETRIES", "3")))
 UPLOAD_CONCURRENCY  = max(1, int(os.getenv("UPLOAD_CONCURRENCY", "6")))
 # Гайд Exorde: в одной загрузке 1..100 элементов («Too many items» -> 400). Больший вход режем на части.
 UPLOAD_MAX_ITEMS    = max(1, int(os.getenv("UPLOAD_MAX_ITEMS", "100")))
+# Как делить входящий батч (от bpipe приходит любое число элементов) на загрузки:
+#   domain (по умолчанию) — по одной загрузке на каждый домен (reddit.com, threads.net, ...); все загрузки батча стартуют
+#                           одновременно и сразу: без таймаутов и без накопления между батчами
+#   none                  — одна загрузка на весь батч (как раньше); только больше UPLOAD_MAX_ITEMS режется на части
+UPLOAD_SPLIT        = os.getenv("UPLOAD_SPLIT", "domain").strip().lower()
+if UPLOAD_SPLIT not in ("domain", "none"):
+    UPLOAD_SPLIT = "domain"
+# Разбивка по доменам даёт несколько загрузок на один батч, поэтому лимит одновременных загрузок увеличивается во столько
+# раз, чтобы они не ждали друг друга в очереди семафора (объём данных тот же, соединений aiohttp по умолчанию до 100)
+UPLOAD_SPLIT_CONC_MULT = max(1, int(os.getenv("UPLOAD_SPLIT_CONC_MULT", "3")))
 # Локальная валидация перед отправкой: невалидный элемент не должен ронять весь батч.
 VALIDATE            = os.getenv("VALIDATE", "true").lower() in ("1", "true", "yes", "on")
 # Окно свежести created_at; 0 = не проверять (бэкфилл, когда его явно запросил Exorde Labs).
@@ -49,7 +59,8 @@ FAILSAFE_BYPASS_S   = max(10, int(os.getenv("VALIDATE_FAILSAFE_BYPASS_SECONDS", 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 routes = RouteManager(UPLOAD_API_URL)
-_upload_sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
+UPLOAD_CONCURRENCY_EFFECTIVE = UPLOAD_CONCURRENCY * (UPLOAD_SPLIT_CONC_MULT if UPLOAD_SPLIT == "domain" else 1)
+_upload_sem = asyncio.Semaphore(UPLOAD_CONCURRENCY_EFFECTIVE)
 
 _started = time.monotonic()
 _stats = {
@@ -531,6 +542,33 @@ async def _send_chunk(items: list, depth: int = 0):
         _trace_items("t_fail", items)
 
 
+def _domain_of(it) -> str:
+    try:
+        d = it["item"]["domain"]
+        return d.strip().lower() if isinstance(d, str) and d.strip() else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def make_chunks(valid: list) -> list:
+    """Проверенный батч -> список загрузок. domain: по одной группе на домен (порядок внутри группы сохраняется),
+    none: один батч на всё. Любая группа длиннее UPLOAD_MAX_ITEMS режется на части."""
+    if UPLOAD_SPLIT == "domain":
+        groups: dict = {}
+        for it in valid:
+            groups.setdefault(_domain_of(it), []).append(it)
+        parts = list(groups.values())
+    else:
+        parts = [valid]
+    chunks: list = []
+    for g in parts:
+        if len(g) <= UPLOAD_MAX_ITEMS:
+            chunks.append(g)
+        else:
+            chunks.extend(g[i:i + UPLOAD_MAX_ITEMS] for i in range(0, len(g), UPLOAD_MAX_ITEMS))
+    return chunks
+
+
 async def handle_commit(request: web.Request) -> web.Response:
     global _active_tasks
     try:
@@ -550,12 +588,14 @@ async def handle_commit(request: web.Request) -> web.Response:
     if dropped:
         _stats["items_dropped_validation"] += dropped
         log.warning(f"🧹 валидация: отброшено {dropped} из {n}")
-    log.info(f"📥 Батч получен: {n} элементов" + (f" (к отправке {len(valid)})" if dropped else ""))
+    chunks = make_chunks(valid) if valid else []
+    log.info(f"📥 Батч получен: {n} элементов" + (f" (к отправке {len(valid)})" if dropped else "")
+             + (f" → {len(chunks)} загр." if len(chunks) > 1 else ""))
 
-    if valid:
+    if chunks:
         _active_tasks = [t for t in _active_tasks if not t.done()]
-        for i in range(0, len(valid), UPLOAD_MAX_ITEMS):
-            _active_tasks.append(asyncio.create_task(_send_chunk(valid[i:i + UPLOAD_MAX_ITEMS])))
+        for c in chunks:                      # все загрузки батча стартуют сразу, ничего не ждём
+            _active_tasks.append(asyncio.create_task(_send_chunk(c)))
     return web.Response(text="received", status=200)
 
 
@@ -569,6 +609,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "stats": _stats,
         "validation": _validation_snapshot(),
         "active_tasks": len(_active_tasks),
+        "split": UPLOAD_SPLIT,
+        "upload_concurrency": UPLOAD_CONCURRENCY_EFFECTIVE,
     })
 
 
@@ -606,7 +648,8 @@ async def on_startup(app: web.Application):
         log.info(f"✅ Transactioneer запущен | address={MAIN_ADDRESS[:10]}...")
     log.info(f"   Upload API: {UPLOAD_API_URL}")
     log.info(f"   Порт: {TRANSACTIONEER_PORT} | max items/загрузка: {UPLOAD_MAX_ITEMS} | "
-             f"validate={VALIDATE} max_age={VALIDATE_MAX_AGE}s")
+             f"validate={VALIDATE} max_age={VALIDATE_MAX_AGE}s | split={UPLOAD_SPLIT} "
+             f"concurrency={UPLOAD_CONCURRENCY_EFFECTIVE}")
 
 
 async def on_cleanup(app: web.Application):
