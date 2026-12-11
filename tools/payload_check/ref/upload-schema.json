@@ -1,0 +1,225 @@
+{
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "object",
+            "properties": {
+              "created_at": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "raw_content": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "translated_content": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "picture": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^https?://"
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "username": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "userprofile_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "external_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "external_parent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "domain": {
+                "type": "string",
+                "minLength": 1
+              },
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^https?://"
+              },
+              "language": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 3
+              }
+            },
+            "required": [
+              "created_at",
+              "domain",
+              "url",
+              "language"
+            ]
+          },
+          "analysis": {
+            "type": "object",
+            "properties": {
+              "classification": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "score": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "required": [
+                  "label",
+                  "score"
+                ]
+              },
+              "language_score": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "sentiment": {
+                "type": "number",
+                "minimum": -1,
+                "maximum": 1
+              },
+              "embedding": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "source_type": {
+                "type": "string",
+                "enum": [
+                  "social",
+                  "news"
+                ]
+              },
+              "emotion": {
+                "type": "object",
+                "required": [
+                  "love",
+                  "admiration",
+                  "joy",
+                  "approval",
+                  "caring",
+                  "excitement",
+                  "gratitude",
+                  "desire",
+                  "anger",
+                  "optimism",
+                  "disapproval",
+                  "grief",
+                  "annoyance",
+                  "pride",
+                  "curiosity",
+                  "neutral",
+                  "disgust",
+                  "disappointment",
+                  "realization",
+                  "fear",
+                  "relief",
+                  "confusion",
+                  "remorse",
+                  "embarrassment",
+                  "surprise",
+                  "sadness",
+                  "nervousness"
+                ]
+              },
+              "top_keywords": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "classification",
+              "sentiment",
+              "embedding",
+              "source_type",
+              "emotion",
+              "top_keywords"
+            ]
+          },
+          "collection_client_version": {
+            "type": "string"
+          },
+          "collection_module": {
+            "type": "string"
+          },
+          "collected_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item",
+          "analysis",
+          "collected_at"
+        ]
+      }
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "SPOTTING",
+        "VALIDATION"
+      ]
+    }
+  },
+  "required": [
+    "items",
+    "kind"
+  ]
+}

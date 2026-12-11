@@ -1,4 +1,5 @@
 import logging
+import os
 from importlib import metadata
 from datetime import datetime, timezone
 import cupy as cp
@@ -42,6 +43,24 @@ except (ImportError, AttributeError):
 
 from tag import tag
 from collections import Counter
+
+# Версия клиента не меняется за время жизни процесса: metadata.version() читает диск (~0.6 мс на вызов),
+# поэтому считаем один раз, а не на каждый элемент.
+_CLIENT_VERSION = CollectionClientVersion(f"exorde:v.{metadata.version('exorde_data')}")
+_COLLECTION_MODULE = CollectionModule("micro")
+
+# Округление эмбеддинга сокращает JSON вдвое (8 КБ -> 4 КБ на элемент). 0 = выключено (как раньше).
+# Меньше 6 знаков не допускается: ниже уже заметно искажает вектор.
+EMBEDDING_DECIMALS = int(os.getenv("EMBEDDING_DECIMALS", "0"))
+if EMBEDDING_DECIMALS > 0:
+    EMBEDDING_DECIMALS = max(6, EMBEDDING_DECIMALS)
+
+
+def _compact_embedding(e):
+    if EMBEDDING_DECIMALS <= 0:
+        return e
+    return Embedding(np.round(np.asarray(e, dtype=np.float64), EMBEDDING_DECIMALS).tolist())
+
 
 def clear_cupy_memory():
     try:
@@ -259,13 +278,15 @@ def merge_chunks(chunks: list[ProcessedItem]) -> ProcessedItem:
                         closest_idx = np.argmin(distances)
                         closest_embedding = Embedding(list(embedding_list[closest_idx].astype(float)))
                 else:
-                    closest_embedding = Embedding([0.0] * 384)
+                    raise ValueError("no embeddings to aggregate")
 
                 clear_cupy_memory()
 
-            except (cp.cuda.memory.OutOfMemoryError, RuntimeError, Exception):
-                logging.warning("Error in embedding aggregation, using default")
-                closest_embedding = Embedding([0.0] * 384)
+            except Exception:
+                # Нулевой эмбеддинг сервер отклоняет, а подставлять выдуманные значения нельзя:
+                # пробрасываем ошибку — внешний except вернёт None, и элемент будет отброшен.
+                logging.warning("Error in embedding aggregation, item dropped")
+                raise
 
             _merged_analysis = ProtocolAnalysis(
                 classification=category_aggregated,
@@ -402,10 +423,22 @@ def process_batch(
         tag_span.set_status(StatusCode.OK)
 
     complete_processes: dict[int, list[ProcessedItem]] = {}
+    failed_ids: set = set()
+    dropped_no_analysis = 0
     for (id, processed), analysis in zip(batch, analysis_results):
+        if analysis is None:
+            dropped_no_analysis += 1
+            failed_ids.add(id)          # сбой на любом куске длинного текста = отбрасываем элемент целиком
+            continue
+        # Анализ шёл по тексту без ссылок (tag выше), а в translated_content ссылки возвращаем: для английского
+        # он обязан совпадать с raw_content, для остальных ссылки — часть перевода, как в примерах гайда.
+        _translated = processed.translation.translation
+        _suffix = processed.item.get("links_suffix") if hasattr(processed.item, "get") else None
+        if _suffix and not _translated.endswith(_suffix):
+            _translated += _suffix
         prot_item: ProtocolItem = ProtocolItem(
             raw_content=Content(processed.item.content),
-            translated_content=Content(processed.translation.translation),
+            translated_content=Content(_translated),
             created_at=processed.item.created_at,
             domain=processed.item.domain,
             url=Url(processed.item.url),
@@ -438,7 +471,7 @@ def process_batch(
             top_keywords=processed.top_keywords,
             language_score=analysis.language_score,
             sentiment=analysis.sentiment,
-            embedding=analysis.embedding,
+            embedding=_compact_embedding(analysis.embedding),
             source_type=get_source_type(prot_item),
             emotion=analysis.emotion,
         )
@@ -463,15 +496,17 @@ def process_batch(
         completed: ProcessedItem = ProcessedItem(
             item=prot_item,
             analysis=_analysis,
-            collection_client_version=CollectionClientVersion(
-                f"exorde:v.{metadata.version('exorde_data')}"
-            ),
-            collection_module=CollectionModule("micro"),
-            collected_at=CollectedAt(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"),
+            collection_client_version=_CLIENT_VERSION,
+            collection_module=_COLLECTION_MODULE,
+            collected_at=CollectedAt(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
         )
         if not complete_processes.get(id, {}):
             complete_processes[id] = []
         complete_processes[id].append(completed)
+    if dropped_no_analysis:
+        for _fid in failed_ids:
+            complete_processes.pop(_fid, None)
+        logging.warning(f"[BATCH] отброшено элементов без анализа (ошибка тегирования): {len(failed_ids)}")
     aggregated = []
     with tracer.start_as_current_span("merge_chunks") as merge_chunks_span:
         for __key__, values in complete_processes.items():

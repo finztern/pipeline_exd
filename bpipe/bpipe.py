@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from timeit import default_timer as timerit
@@ -88,6 +89,26 @@ class TooBigError(Exception):
     pass
 
 
+# Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
+# для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
+# Сводка: ./run.sh logs --no-color --since 10m ... | python3 tools/trace_latency.py
+TRACE_SAMPLE = int(os.getenv("TRACE_SAMPLE", "0") or 0)
+
+
+def _trace(stage: str, eid) -> None:
+    if TRACE_SAMPLE and eid and zlib.crc32(str(eid).encode()) % TRACE_SAMPLE == 0:
+        log.info(f"TRACE {stage} {eid} {time.time():.3f}")
+
+
+def _trace_items(stage: str, items) -> None:
+    if TRACE_SAMPLE:
+        for it in items:
+            try:
+                _trace(stage, it["item"].get("external_id"))
+            except Exception:
+                pass
+
+
 async def send_batch_to_transactioneer(processed_batch: dict):
     global _session, _stats
     if _session is None:
@@ -99,6 +120,7 @@ async def send_batch_to_transactioneer(processed_batch: dict):
         log.warning("Батч пустой — пропускаем отправку")
         return
 
+    _trace_items("b_out", items)
     try:
         async with _session.post(
             commit_url,
@@ -248,6 +270,9 @@ async def batch_processing_loop():
 
         batch_id += 1
         log.info(f"[Batch-{batch_id}] Обрабатываем {len(batch)} элементов...")
+        if TRACE_SAMPLE:
+            for _bid, _pr in batch:
+                _trace("b_proc", getattr(_pr.item, "external_id", None))
 
         t0 = timerit()
         try:
@@ -259,6 +284,7 @@ async def batch_processing_loop():
             )
             t1 = timerit()
             log.info(f"[Batch-{batch_id}] ✅ ML готово за {t1-t0:.2f}с")
+            _trace_items("b_done", processed_batch["items"])
 
             task = asyncio.create_task(send_batch_to_transactioneer(processed_batch))
             _send_tasks.add(task)
@@ -286,6 +312,7 @@ async def handle_receive_item(request: web.Request) -> web.Response:
 
     try:
         external_id_value    = raw_item["item"].get("external_id") or ""
+        _trace("b_in", external_id_value)
         author_value         = raw_item["item"].get("author") or ""
         title_value          = raw_item["item"].get("title") or ""
         ext_parent_id        = raw_item["item"].get("external_parent_id") or ""
@@ -319,6 +346,8 @@ async def handle_receive_item(request: web.Request) -> web.Response:
             processed_item.item["userprofile_url"] = UserProfileUrl(raw_item["item"]["userprofile_url"])
         if raw_item["item"].get("summary"):
             processed_item.item["summary"] = raw_item["item"]["summary"]
+        if raw_item["item"].get("links_suffix"):
+            processed_item.item["links_suffix"] = raw_item["item"]["links_suffix"]
         if raw_item["item"].get("picture"):
             processed_item.item["picture"] = raw_item["item"]["picture"]
 

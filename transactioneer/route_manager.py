@@ -78,11 +78,13 @@ def _parse_proxy(line: str) -> list:
     return [(s, host, port, user, pwd) for s in schemes if s == "http" or s in SOCKS_SCHEMES]
 
 
-def multipart_file(filename: str, content: str) -> tuple:
+def multipart_file(filename: str, content) -> tuple:
+    """content: str или bytes (orjson.dumps отдаёт bytes — лишнего encode/decode нет)."""
     b = uuid.uuid4().hex
     head = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
             f'Content-Type: application/json\r\n\r\n').encode()
-    return head + content.encode("utf-8") + f"\r\n--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
+    body = content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8")
+    return head + body + f"\r\n--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
 
 
 def is_mangled(status: int, body: str) -> bool:

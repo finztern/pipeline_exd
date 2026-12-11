@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import faulthandler
 import shutil
 import subprocess
@@ -34,6 +35,8 @@ PORT        = int(os.getenv("GPU_TRANSLATOR_PORT", "8004"))
 UPIPE_URL   = os.getenv("UPIPE_URL", "").strip()
 QUEUE_SIZE  = int(os.getenv("GPU_QUEUE_SIZE", "2000"))
 BATCH_SIZE  = max(1, int(os.getenv("GPU_BATCH_SIZE", "16")))
+# drop (по умолчанию) | pass — пропускать идентичный перевод маршрута mul (старое поведение)
+MUL_IDENTICAL_ACTION = os.getenv("MUL_IDENTICAL_ACTION", "drop").strip().lower()
 MAX_WAIT    = max(0.1, float(os.getenv("GPU_MAX_WAIT_SECONDS", "5")))
 MIN_BATCH   = max(1, min(BATCH_SIZE, int(os.getenv("GPU_MIN_BATCH", "1"))))
 INFLIGHT    = max(1, int(os.getenv("GPU_INFLIGHT", "2")))
@@ -46,6 +49,77 @@ MAX_TOKENS  = int(os.getenv("GPU_MAX_TOKENS", "150"))
 DECODE_RATIO = float(os.getenv("GPU_DECODE_RATIO", "2.0"))
 DECODE_PAD  = int(os.getenv("GPU_DECODE_PAD", "16"))
 SEND_RETRIES = max(1, int(os.getenv("GPU_SEND_RETRIES", "4")))
+SEND_CONCURRENCY = max(1, int(os.getenv("GPU_SEND_CONCURRENCY", "20")))   # одновременных POST обратно в upipe
+# Диагностика: сколько «идентичных» переводов (перевод == оригинал) вывести в лог с языком и началом текста; 0 = выключено
+IDENT_LOG_MAX = max(0, int(os.getenv("GPU_IDENT_LOG_MAX", "0")))
+# Что делать с переводом, упёршимся в потолок длины (почти наверняка зацикливание/галлюцинация, а не перевод):
+# drop (по умолчанию) — отбросить элемент; pass — отправить как есть (прежнее поведение)
+CAP_ACTION = os.getenv("GPU_CAP_ACTION", "drop").strip().lower()
+# «Перевод» совпал с оригиналом (после очистки эмодзи): текст — английский или не требует перевода, а язык детектора был
+# догадкой. drop (по умолчанию) — отбросить; english — вернуть как английский элемент (language=en, translated_content ==
+# raw_content), если текст латиницей, с гласной и не набран заглавными (коды вроде "SM-SITJF2" не спасаются).
+IDENTICAL_ACTION = os.getenv("GPU_IDENTICAL_ACTION", "drop").strip().lower()
+_VOWELS = frozenset("aeiouAEIOU")
+
+
+def _rescuable_english(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return (len(letters) >= 3 and all(ord(ch) < 0x250 for ch in letters)
+            and any(ch in _VOWELS for ch in letters) and not all(ch.isupper() for ch in letters))
+_CAPPED = "\x00capped\x00"
+_EMPTY = "\x00empty\x00"
+# Второй шанс для упёршихся в потолок (зацикливание, GPU_CAP_ACTION=drop): тот же текст без «шума» (~, ㅋㅋ, растянутые
+# буквы) и декодирование с запретом повторов n-грамм и штрафом за повтор. Такие элементы иначе отбрасываются, поэтому
+# ничего не теряем: пробуем вернуть. Итоговый результат принимается только если вывод закончился до потолка.
+RETRY_CAPPED = os.getenv("GPU_RETRY_CAPPED", "1").strip().lower() in ("1", "true", "yes", "on")
+RETRY_NGRAM = max(0, int(os.getenv("GPU_RETRY_NGRAM", "3")))
+RETRY_PENALTY = float(os.getenv("GPU_RETRY_PENALTY", "1.2"))
+RETRY_BEAM = max(1, int(os.getenv("GPU_RETRY_BEAM", "2")))
+RETRY_RATIO = float(os.getenv("GPU_RETRY_RATIO", "1.6"))
+RETRY_PAD = int(os.getenv("GPU_RETRY_PAD", "8"))
+_TILDE_RE = re.compile(r"[~〜～]+")
+_JAMO_RE = re.compile(r"[\u3130-\u318F]+")          # ㅋㅋ ㅎㅎ ㅠㅠ — смех/плач, на них модель ломается
+_REPEAT_RE = re.compile(r"(.)\1{3,}")                # "이이이이이" -> "이이이", "!!!!!!" -> "!!!"
+
+
+def _norm_retry(t: str) -> str:
+    t = _REPEAT_RE.sub(r"\1\1\1", _JAMO_RE.sub(" ", _TILDE_RE.sub(" ", t)))
+    return re.sub(r"\s+", " ", t).strip()
+
+
+class RetryView:
+    """Тот же backend, но повторная попытка: нормализованный текст + «антизацикливающее» декодирование."""
+
+    def __init__(self, base):
+        self.base = base
+
+    def translate(self, texts: list, srcs: list) -> list:
+        return self.base.translate([_norm_retry(t) for t in texts], srcs, retry=True)
+
+
+def _retry_view(backend):
+    v = getattr(backend, "_retry_view_obj", None)
+    if v is None:
+        v = RetryView(backend)
+        backend._retry_view_obj = v
+    return v
+# Эмодзи и символы (♪ ☺ 😭 🙏 …) ломают OPUS-MT: модель зацикливается на ". . ." и "♪ ♪ ♪". Перед переводом убираем их
+# (в переводе их нет; оригинал в raw_content не меняется). Текст без букв/цифр после очистки не переводится.
+STRIP_EMOJI = os.getenv("GPU_STRIP_EMOJI", "1").strip().lower() in ("1", "true", "yes", "on")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U00002190-\U000021FF\U00002300-\U000023FF\U00002600-\U000027BF"
+                       "\U00002B00-\U00002BFF\U0000FE00-\U0000FE0F\U0000200D\U000E0020-\U000E007F]")
+
+
+def _clean(t: str) -> str:
+    return re.sub(r"\s+", " ", _EMOJI_RE.sub(" ", t)).strip()
+# Борьба с зацикливанием декодера (эксперимент, по умолчанию выключено): запрет повтора n-грамм и штраф за повтор.
+# Передаются в CTranslate2 translate_batch только если заданы. Оценка — по /stats: hit_cap_pct и dt_ema_s.
+NO_REPEAT_NGRAM = max(0, int(os.getenv("GPU_NO_REPEAT_NGRAM", "0")))
+REPETITION_PENALTY = float(os.getenv("GPU_REPETITION_PENALTY", "1.0"))
+# Диагностика: вывести в лог первые N переводов, упёршихся в потолок (исходник + начало вывода); 0 = выключено
+CAP_LOG_MAX = max(0, int(os.getenv("GPU_CAP_LOG_MAX", "0")))
+_cap_logged = 0
+_dt_ema = 0.0        # скользящее среднее времени батча, с
 NLLB_ONLY   = {x.strip().lower() for x in os.getenv("NLLB_ONLY", "").split(",") if x.strip()}
 COMPUTE     = os.getenv("GPU_COMPUTE_TYPE", "int8")
 DEVICE      = os.getenv("GPU_DEVICE", "cuda")
@@ -72,6 +146,16 @@ SAMPLE_PATH = os.getenv("GPU_SAMPLE_PATH", "").strip()
 SAMPLE_MAX  = int(os.getenv("GPU_SAMPLE_MAX", "5000"))
 
 
+# У OPUS-MT нет отдельных моделей для вариантов китайского (opus-mt-zh-tw-en не существует) — есть одна opus-mt-zh-en.
+# Collector присылает "zh" (упрощённый) и "zt" (традиционный), в OPUS_LANGS пишут и zh-cn/zh-tw: всё сводим к "zh".
+_OPUS_ALIAS = {"zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "zt": "zh"}
+
+
+def _opus_code(code: str) -> str:
+    code = code.strip().lower()
+    return _OPUS_ALIAS.get(code, code)
+
+
 def _opus_map() -> dict:
     raw = os.getenv("OPUS_MODELS", "").strip()
     if raw:
@@ -79,7 +163,7 @@ def _opus_map() -> dict:
     explicit = os.getenv("OPUS_LANGS", "").strip()
     if explicit.lower() in ("none", "off", "-"):
         return {}
-    langs =[l.strip() for l in (explicit or OPUS_LANGS).split(",") if l.strip()]
+    langs = list(dict.fromkeys(_opus_code(l) for l in (explicit or OPUS_LANGS).split(",") if l.strip()))
     if not explicit:
         langs += [l for l in [*GROUPS, "pt", "ro"] if l not in langs]
     m = {}
@@ -141,11 +225,38 @@ _lang_counts: Counter = Counter()
 _done_ts: deque = deque()
 RATE_WINDOWS = {"10m": 600, "30m": 1800, "60m": 3600}
 _bucket_items = 0  # сколько текстов сейчас лежит в buckets воркера
+_len_stats: dict = {}                # корзина длины текста -> [переведено, идентично, упёрлось в потолок]
+_LEN_BUCKETS = ((15, "<15"), (25, "15-24"), (40, "25-39"), (80, "40-79"), (10**9, "80+"))
+
+
+def _len_bucket(n: int) -> str:
+    for lim, name in _LEN_BUCKETS:
+        if n < lim:
+            return name
+    return "80+"
+
+
+_capped_langs: Counter = Counter()   # языки, на которых вывод зациклился (модель не умеет язык или ломается на нём)
+_ident_langs: Counter = Counter()   # языки, на которых перевод совпал с оригиналом (потраченное впустую время GPU)
+_ident_logged = 0
+_wait_ema = 0.0     # скользящее среднее ожидания элемента в очереди переводчика до старта его батча, с
+_wait_max = 0.0     # максимум ожидания за последние ~100 батчей, с
+_wait_recent: deque = deque(maxlen=100)
 _stats = {
     "received": 0, "translated": 0, "returned": 0, "identical": 0,
     "unsupported": 0, "rejected_busy": 0, "errors": 0, "send_errors": 0,
     "batches": 0, "batched_items": 0, "too_long": 0, "mul_routed": 0, "mul_identical_passed": 0,
     "send_retries": 0,
+    "hit_cap": 0,
+    "emoji_stripped": 0,
+    "empty_after_clean": 0,
+    "dup_saved": 0,
+    "identical_rescued_en": 0,
+    "capped_retried": 0,
+    "retry_ok": 0,
+    "retry_failed": 0,
+    "retry_capped": 0,
+    "retry_overflow": 0,
 }
 
 
@@ -214,25 +325,42 @@ class Backend:
         if cur:
             yield cur
 
-    def translate(self, texts: list, srcs: list) -> list:
+    def translate(self, texts: list, srcs: list, retry: bool = False) -> list:
         toks = [self._encode(t, s) for t, s in zip(texts, srcs)]
         order = sorted((i for i in range(len(toks)) if toks[i] is not None), key=lambda i: len(toks[i]))
         out = [None if t is None else "" for t in toks]
         for chunk in self._chunks(order, toks):
             batch = [toks[i] for i in chunk]
-            limit = min(MAX_TOKENS, int(len(batch[-1]) * DECODE_RATIO) + DECODE_PAD)
+            ratio, pad = (RETRY_RATIO, RETRY_PAD) if retry else (DECODE_RATIO, DECODE_PAD)
+            limit = min(MAX_TOKENS, int(len(batch[-1]) * ratio) + pad)
             kwargs = dict(
-                beam_size=BEAM, max_batch_size=len(batch), max_decoding_length=limit, return_scores=False,
+                beam_size=RETRY_BEAM if retry else BEAM, max_batch_size=len(batch), max_decoding_length=limit,
+                return_scores=False,
             )
             if self.nllb:
                 kwargs["target_prefix"] = [[TARGET]] * len(batch)
+            if NO_REPEAT_NGRAM:
+                kwargs["no_repeat_ngram_size"] = NO_REPEAT_NGRAM
+            if REPETITION_PENALTY != 1.0:
+                kwargs["repetition_penalty"] = REPETITION_PENALTY
+            if retry:
+                if RETRY_NGRAM:
+                    kwargs["no_repeat_ngram_size"] = RETRY_NGRAM
+                if RETRY_PENALTY != 1.0:
+                    kwargs["repetition_penalty"] = RETRY_PENALTY
             results = self.tr.translate_batch(batch, **kwargs)
+            capped = [len(r.hypotheses[0]) >= limit - 1 for r in results]
+            _stats["retry_capped" if retry else "hit_cap"] += sum(capped)
             hyps = [r.hypotheses[0][1:] if self.nllb else r.hypotheses[0] for r in results]
             decoded = self.tok.batch_decode(
                 [self.tok.convert_tokens_to_ids(h) for h in hyps], skip_special_tokens=True,
             )
-            for i, t in zip(chunk, decoded):
-                out[i] = t
+            global _cap_logged
+            for i, t, cp in zip(chunk, decoded, capped):
+                if cp and not retry and _cap_logged < CAP_LOG_MAX:
+                    _cap_logged += 1
+                    log.info(f"CAPPED limit={limit} src={texts[i][:80]!r} out={t[:120]!r}")
+                out[i] = _CAPPED if (cp and CAP_ACTION == "drop") else t
         return out
 
 
@@ -242,11 +370,12 @@ def _candidates(lang: str) -> list:
         return [(OPUS_FALLBACK, False, "")] if OPUS_FALLBACK else []
     base = lang.split("-")[0]
     code = FLORES.get(lang) or FLORES.get(base)
+    ob = _opus_code(lang) if _opus_code(lang) in OPUS_MODELS else _opus_code(base)    # zt / zh-tw -> zh
     out = []
     if lang not in NLLB_ONLY and base not in NLLB_ONLY:
-        if base in OPUS_MODELS:
-            out.append((OPUS_MODELS[base], False, ""))
-        if OPUS_FALLBACK and (code or base in OPUS_MODELS):
+        if ob in OPUS_MODELS:
+            out.append((OPUS_MODELS[ob], False, ""))
+        if OPUS_FALLBACK and (code or ob in OPUS_MODELS):
             out.append((OPUS_FALLBACK, False, ""))
     if code and not NLLB_OFF:
         out.append((NLLB_NAME, True, code))
@@ -350,35 +479,93 @@ def _rates() -> dict:
 
 
 async def _process_batch(loop, backend: Backend, items: list):
-    global _gpu_busy
-    texts = [j[0]["content"] for j in items]
+    global _gpu_busy, _wait_ema, _wait_max, _ident_logged, _dt_ema
+    raw_texts = [j[0]["content"] for j in items]
+    texts = [_clean(t) for t in raw_texts] if STRIP_EMOJI else raw_texts
+    if STRIP_EMOJI:
+        _stats["emoji_stripped"] += sum(1 for a, b in zip(texts, raw_texts) if a != b.strip())
     srcs = [j[2] for j in items]
     t0 = time.monotonic()
+    waits = [t0 - j[3] for j in items]
+    _wait_recent.append(max(waits))
+    _wait_ema = 0.9 * _wait_ema + 0.1 * (sum(waits) / len(waits))
+    _wait_max = max(_wait_recent)
     try:
-        outs = await loop.run_in_executor(_pool, backend.translate, texts, srcs)
+        # без букв/цифр после очистки переводить нечего; одинаковые тексты (боты, спам) переводим один раз
+        live = [i for i, t in enumerate(texts) if any(ch.isalnum() for ch in t)]
+        pos, u_texts, u_srcs, where = {}, [], [], {}
+        for i in live:
+            k = (texts[i], srcs[i])
+            if k not in pos:
+                pos[k] = len(u_texts)
+                u_texts.append(texts[i])
+                u_srcs.append(srcs[i])
+            where[i] = pos[k]
+        _stats["dup_saved"] += len(live) - len(u_texts)
+        u_outs = await loop.run_in_executor(_pool, backend.translate, u_texts, u_srcs) if u_texts else []
+        outs = [u_outs[where[i]] if i in where else _EMPTY for i in range(len(items))]
     except Exception as e:
         _stats["errors"] += len(items)
         log.error(f"Ошибка перевода батча: {e}", exc_info=True)
         return
     dt = time.monotonic() - t0
+    _dt_ema = dt if not _dt_ema else 0.95 * _dt_ema + 0.05 * dt
     _gpu_busy += dt
     _stats["batches"] += 1
     _stats["batched_items"] += len(items)
 
     sent = 0
-    for (item, _, _), out in zip(items, outs):
+    for (item, be0, src0, _), out in zip(items, outs):
         if out is None:
             _stats["too_long"] += 1
             continue
+        if out == _EMPTY:
+            _stats["empty_after_clean"] += 1
+            continue
+        _b = _len_stats.setdefault(_len_bucket(len(item["content"])), [0, 0, 0])
+        if out == _CAPPED:
+            if isinstance(backend, RetryView):
+                _stats["retry_failed"] += 1                      # и со второй попытки зациклилось: отбрасываем окончательно
+            else:
+                _b[2] += 1
+                _capped_langs[str(item.get("detected_lang", "")).lower()] += 1
+                if RETRY_CAPPED:
+                    try:
+                        _queue.put_nowait((item, _retry_view(be0), src0, time.monotonic()))
+                        _stats["capped_retried"] += 1
+                        continue
+                    except asyncio.QueueFull:
+                        _stats["retry_overflow"] += 1
+            _stats["capped_dropped"] = _stats.get("capped_dropped", 0) + 1
+            continue
         out = out.strip()
-        same = out == item["content"].strip()
+        same = out == item["content"].strip() or (STRIP_EMOJI and out == _clean(item["content"]))
         mul = item.get("translate_route") == "mul"
-        if not out or (same and not mul):
+        if not out or (same and (not mul or MUL_IDENTICAL_ACTION != "pass")):
+            # гайд Exorde: не-английский элемент с translated_content == raw_content штрафуется («laziness»), а язык
+            # здесь — лишь догадка детектора. Поэтому по умолчанию такие элементы отбрасываем.
             _stats["identical"] += 1
+            _b[1] += 1
+            _lg = str(item.get("detected_lang", "")).lower()
+            _ident_langs[_lg] += 1
+            if _ident_logged < IDENT_LOG_MAX:
+                _ident_logged += 1
+                log.info(f"IDENT lang={_lg} route={item.get('translate_route', '-')} text={item['content'][:100]!r}")
+            if out and same and IDENTICAL_ACTION == "english" and _rescuable_english(item["content"]):
+                _stats["identical_rescued_en"] += 1
+                en_item = dict(item)
+                en_item["detected_lang"] = "en"
+                task = asyncio.create_task(_send_back(en_item, item["content"]))
+                _bg.add(task)
+                task.add_done_callback(_bg.discard)
+                sent += 1
             continue
         if same:
             _stats["mul_identical_passed"] += 1
         _stats["translated"] += 1
+        if isinstance(backend, RetryView):
+            _stats["retry_ok"] += 1
+        _b[0] += 1
         _lang_counts[str(item.get("detected_lang", "")).lower()] += 1
         task = asyncio.create_task(_send_back(item, out))
         _bg.add(task)
@@ -386,7 +573,7 @@ async def _process_batch(loop, backend: Backend, items: list):
         sent += 1
     _record_done(sent)
     if dt > 0.5 or _stats["batches"] % 200 == 0:
-        log.info(f"batch={len(items)} ok={sent} {dt:.2f}s ({len(items) / max(dt, 1e-3):.1f}/s) q={_queue.qsize()} backlog={_queue.qsize() + _bucket_items} batches={_stats['batches']}")
+        log.info(f"batch={len(items)} ok={sent} {dt:.2f}s ({len(items) / max(dt, 1e-3):.1f}/s) q={_queue.qsize()} backlog={_queue.qsize() + _bucket_items} wait_max={max(waits):.1f}s wait_avg={sum(waits) / len(waits):.1f}s batches={_stats['batches']}")
 
 
 async def _worker():
@@ -488,7 +675,7 @@ async def handle_translate(request: web.Request) -> web.Response:
     if item.get("translate_route") == "mul":
         _stats["mul_routed"] += 1
     _save_sample(lang, item["content"])
-    _queue.put_nowait((item, route[0], route[1]))
+    _queue.put_nowait((item, route[0], route[1], time.monotonic()))
     return web.Response(status=202, text="accepted")
 
 
@@ -523,6 +710,13 @@ async def handle_stats(request: web.Request) -> web.Response:
         "gpu_busy_s": round(_gpu_busy, 2),
         "gpu_busy_pct": round(100 * _gpu_busy / max(1.0, time.monotonic() - _started), 1),
         "rate_per_sec": _rates(),
+        "wait_ema_s": round(_wait_ema, 2),
+        "dt_ema_s": round(_dt_ema, 3),
+        "hit_cap_pct": round(100.0 * _stats["hit_cap"] / max(1, _stats["batched_items"]), 2),
+        "wait_max_recent_s": round(_wait_max, 2),
+        "identical_by_lang": dict(_ident_langs.most_common(15)),
+        "capped_by_lang": dict(_capped_langs.most_common(15)),
+        "by_len": {k: {"translated": v[0], "identical": v[1], "capped": v[2]} for k, v in sorted(_len_stats.items())},
         "stats": _stats,
         "languages": dict(_lang_counts.most_common()),
     })
@@ -548,7 +742,7 @@ async def _init():
     if SAMPLE_PATH and os.path.isfile(SAMPLE_PATH):
         with open(SAMPLE_PATH, encoding="utf-8") as f:
             _sample_n = sum(1 for _ in f)
-    _session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=20, keepalive_timeout=60))
+    _session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=SEND_CONCURRENCY, keepalive_timeout=60))
     try:
         await loop.run_in_executor(None, _load)
         await loop.run_in_executor(None, _log_vram)

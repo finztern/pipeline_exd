@@ -39,29 +39,71 @@ def extract_links(c: dict) -> list[str]:
     return urls
 
 
+NSFW_KEYS = ("over_18", "over18", "link_over_18")
+_IMG_HOSTS = ("i.redd.it", "preview.redd.it", "external-preview.redd.it", "i.imgur.com")
+_IMG_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+
+
+def _flag(v) -> bool:
+    """Строки "false"/"0"/"" — это «нет», а не истина."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y")
+    return bool(v)
+
+
+def _is_image(u) -> bool:
+    if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+        return False
+    rest = u.split("://", 1)[1]
+    host, _, path = rest.partition("/")
+    return host.lower() in _IMG_HOSTS or path.split("?", 1)[0].lower().endswith(_IMG_EXT)
+
+
+def pick_picture(c: dict) -> str:
+    """picture — только реальная картинка поста. url_overridden_by_dest у link-постов ведёт на статью, не на картинку."""
+    u = c.get("url_overridden_by_dest")
+    if _is_image(u):
+        return html.unescape(u)
+    for im in (c.get("preview") or {}).get("images", []):
+        s = html.unescape(((im.get("source") or {}).get("url")) or "")
+        if s.startswith(("http://", "https://")):
+            return s
+    t = c.get("thumbnail") or ""
+    return t if t.startswith(("http://", "https://")) else ""
+
+
 def build_item(c: dict) -> dict | None:
+    # Гайд Exorde (hard rule): NSFW собирать нельзя. У постов есть over_18; у комментариев флага обычно нет —
+    # их сабреддит проверяет collector (NSFW_REDDIT_MODE=check), а если ваш парсер знает флаг, он отсекается здесь.
+    if any(_flag(c.get(k)) for k in NSFW_KEYS):
+        return None
     is_post = c.get("name", "").startswith("t3_") or "title" in c and "body" not in c
     author = c.get("author") or ""
-    title = c.get("title") or ""
-    text = c.get("selftext") if is_post else c.get("body")
-    text = (text or "").strip()
+    # Reddit в JSON экранирует & < > (&amp; &lt; &gt;), а на странице видны обычные символы — берём текст как на странице
+    title = html.unescape(c.get("title") or "").strip()
+    text = html.unescape((c.get("selftext") if is_post else c.get("body")) or "").strip()
+    if text in DELETED:
+        text = ""                                  # "[removed]" — не контент (у поста остаётся заголовок)
     content = f"{title}\n{text}".strip() if is_post else text
-    if text in DELETED and not title or not content:
+    if not content:
         return None
+    subreddit = str(c.get("subreddit") or "").strip()
+    if not subreddit:
+        return None                                # communityName не может быть пустым ("r/")
 
     ext_id = c.get("name") or (("t3_" if is_post else "t1_") + c["id"])
     permalink = c.get("permalink") or ""
     url = permalink if permalink.startswith("http") else "https://www.reddit.com" + permalink
 
-    links = [u for u in extract_links(c) if u != url and u not in content and html.unescape(content).find(u) < 0]
+    links = [u for u in extract_links(c) if u != url and u not in content]
     if links:
-        content += "\n" + "\n".join("--" + u for u in links)
+        content += " -- " + " ".join(links)          # формат A из гайда: текст, " -- ", URL через пробел
 
     summary = {
         "score": str(c.get("score", c.get("ups", ""))),
         "upvote_ratio": str(c.get("upvote_ratio", "")),
         "num_comments": str(c.get("num_comments", "")),
-        "communityName": "r/" + str(c.get("subreddit", "")),
+        "communityName": "r/" + subreddit,
         "data_type": "post" if is_post else "comment",
     }
 
@@ -80,9 +122,8 @@ def build_item(c: dict) -> dict | None:
     if author not in DELETED:
         item["author"] = author
         item["username"] = author
-        item["userprofile_url"] = f"https://www.reddit.com/user/{author}"
-    pic = c.get("url_overridden_by_dest") or c.get("thumbnail") or ""
-    if is_post and pic.startswith(("http://", "https://")):
+    pic = pick_picture(c) if is_post else ""
+    if pic:
         item["picture"] = pic
     return item
 
