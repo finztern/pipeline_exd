@@ -195,6 +195,83 @@ async def run_scenario(script):
     return seen, tx.routes, dict(tx._stats)
 
 
+def dom_item(i, domain):
+    it = good(i)
+    it["item"].update({"domain": domain, "url": f"https://www.{domain}/post/{i}", "external_id": f"id{i}"})
+    it["item"].pop("external_parent_id", None)
+    return it
+
+
+def test_split():
+    mix = [dom_item(1, "reddit.com"), dom_item(2, "threads.net"), dom_item(3, "reddit.com"), dom_item(4, "vk.com"),
+           dom_item(5, "Reddit.com"), dom_item(6, "threads.net")]
+    broken = {"item": {}, "analysis": {}}                       # без домена: не должен ронять разбивку
+    old = tx.UPLOAD_SPLIT
+    tx.UPLOAD_SPLIT, tx.UPLOAD_MAX_ITEMS = "domain", 100
+    ch = tx.make_chunks(mix + [broken])
+    names = [{tx._domain_of(x) for x in c} for c in ch]
+    assert all(len(n) == 1 for n in names), names                # каждая загрузка — один домен
+    assert [len(c) for c in ch] == [3, 2, 1, 1] and names[0] == {"reddit.com"} and names[3] == {"unknown"}
+    assert [x["item"]["external_id"] for x in ch[0]] == ["id1", "id3", "id5"]          # порядок внутри домена сохранён
+    assert sum(len(c) for c in ch) == 7
+    big = [dom_item(i, "reddit.com") for i in range(250)] + [dom_item(900, "vk.com")]
+    assert [len(c) for c in tx.make_chunks(big)] == [100, 100, 50, 1]                      # группа режется по UPLOAD_MAX_ITEMS
+    tx.UPLOAD_SPLIT = "none"
+    assert [len(c) for c in tx.make_chunks(mix)] == [6]                                     # один батч на всё
+    assert [len(c) for c in tx.make_chunks(big)] == [100, 100, 51]
+    assert tx.make_chunks([]) == [[]] or tx.make_chunks([]) == []
+    tx.UPLOAD_SPLIT = old
+    print("✔ разбивка: по доменам (чистые группы, порядок, нарезка по 100), режим none — один батч, битые элементы не ломают")
+
+
+async def test_split_parallel():
+    from aiohttp.test_utils import TestClient, TestServer
+    state = {"inflight": 0, "max": 0, "sizes": []}
+
+    async def handler(request: web.Request):
+        form = await request.post()
+        env = orjson.loads(form["file"].file.read())
+        domains = {i["item"]["domain"] for i in env["items"]}
+        assert len(domains) == 1, domains                         # на сервер уходит один домен за загрузку
+        state["inflight"] += 1
+        state["max"] = max(state["max"], state["inflight"])
+        state["sizes"].append((domains.pop(), len(env["items"])))
+        await asyncio.sleep(0.3)
+        state["inflight"] -= 1
+        n = len(env["items"])
+        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": n, "rejected_items": 0,
+                                  "duplicate_items": 0, "processing_time_ms": 1})
+
+    up = TestServer(web.Application(client_max_size=10**7))
+    up.app.router.add_post("/v1/upload", handler)
+    await up.start_server()
+    tx.UPLOAD_API_URL = f"http://127.0.0.1:{up.port}/v1/upload"
+    async with ClientSession() as sess:
+        tx.routes = FakeRoutes(FakeRoute(sess))
+        tx.UPLOAD_SPLIT, tx.UPLOAD_MAX_ITEMS = "domain", 100
+        tx._upload_sem = asyncio.Semaphore(tx.UPLOAD_CONCURRENCY * tx.UPLOAD_SPLIT_CONC_MULT)
+        tx._stop_reason = ""
+        app = web.Application(client_max_size=500 * 1024 * 1024)
+        app.router.add_post("/commit", tx.handle_commit)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        batch = [dom_item(i, d) for i, d in enumerate(["reddit.com"] * 6 + ["threads.net"] * 4 + ["vk.com"] * 3 + ["x.com"] * 2)]
+        t0 = time.monotonic()
+        r = await client.post("/commit", data=orjson.dumps(batch))
+        t_resp = time.monotonic() - t0
+        assert r.status == 200 and t_resp < 0.15, t_resp            # ответ bpipe не ждёт загрузок
+        while tx._active_tasks and any(not t.done() for t in tx._active_tasks):
+            await asyncio.sleep(0.02)
+        total = time.monotonic() - t0
+        assert sorted(state["sizes"]) == [("reddit.com", 6), ("threads.net", 4), ("vk.com", 3), ("x.com", 2)], state["sizes"]
+        assert state["max"] == 4 and total < 0.3 * 2, (state["max"], total)   # 4 загрузки одновременно, а не по очереди
+        # режим none: одна загрузка на всё, но на сервере домены смешаны — проверка handler'а отключаем
+        await client.close()
+    await up.close()
+    print(f"✔ загрузки разных доменов идут одновременно (макс. параллельно {state['max']}, всё за {total:.2f}с при 0.3с на загрузку); "
+          f"ответ bpipe за {t_resp * 1000:.0f} мс")
+
+
 def test_failsafe():
     tx.VALIDATE_FAILSAFE, tx.FAILSAFE_WINDOW, tx.FAILSAFE_RATIO, tx.FAILSAFE_BYPASS_S = True, 50, 0.9, 30
     tx._win_n = tx._win_drop = 0; tx._bypass_until = 0.0
@@ -289,7 +366,9 @@ async def test_commit_endpoint():
 if __name__ == "__main__":
     test_validation()
     test_failsafe()
+    test_split()
     bench_validation()
     asyncio.run(test_upload())
+    asyncio.run(test_split_parallel())
     asyncio.run(test_commit_endpoint())
     print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ")
