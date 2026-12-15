@@ -91,6 +91,11 @@ services:
     logging: *default-logging
     environment:
       TRANSACTIONEER_PORT: "8002"
+      QUEUE_MAX_ITEMS:     "${QUEUE_MAX_ITEMS:-5000}"
+      SPOOL_MAX_MB:        "${SPOOL_MAX_MB:-200}"
+      SPOOL_RETRY_SECONDS: "${SPOOL_RETRY_SECONDS:-15}"
+      DRAIN_SECONDS:       "${DRAIN_SECONDS:-10}"
+      RECENT_DEDUP_MAX:    "${RECENT_DEDUP_MAX:-200000}"
       UPLOAD_API_URL:      "http://upload.exorde.network/v1/upload"
       UPLOAD_API_TIMEOUT:  "120"
       UPLOAD_MAX_RETRIES:  "3"
@@ -126,6 +131,8 @@ services:
     volumes:
       - ./vpn.txt:/data/vpn.txt:ro
       - ./proxy.txt:/data/proxy.txt:ro
+      - ./spool:/data/spool
+    stop_grace_period: 20s
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8002/health"]
       interval: 10s

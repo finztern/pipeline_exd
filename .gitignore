@@ -7,3 +7,4 @@ __pycache__/
 vpn.txt
 proxy.txt
 bench_out/
+spool/
