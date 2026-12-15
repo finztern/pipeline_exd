@@ -206,6 +206,34 @@ def dom_item(i, domain):
     return it
 
 
+async def test_reject_probe():
+    """Сервер отклоняет элементы с external_id на «bad»; проба должна назвать именно их."""
+    async def handler(request: web.Request):
+        env = orjson.loads((await request.post())["file"].file.read())
+        rej = sum(1 for i in env["items"] if i["item"]["external_id"].endswith("bad"))
+        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": len(env["items"]) - rej,
+                                  "rejected_items": rej, "duplicate_items": 0, "processing_time_ms": 1})
+
+    app = web.Application()
+    app.router.add_post("/v1/upload", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    tx.UPLOAD_API_URL = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1/upload"
+    tx._stop_reason = ""
+    tx._probe_left = 1
+    items = [good(i) for i in range(10)]
+    items[3]["item"]["external_id"] = "t1_x3bad"
+    items[8]["item"]["external_id"] = "t1_x8bad"
+    async with ClientSession() as s:
+        tx.routes = FakeRoutes(FakeRoute(s))
+        found = await tx._find_rejected([tx.make_item(i) for i in items])
+        assert [i.eid for i in found] == ["t1_x3bad", "t1_x8bad"], found
+    await runner.cleanup()
+    print("✔ проба: находит отклонённые элементы")
+
+
 def test_queue():
     def mk(n, domain, start=0):
         return [tx.make_item(dom_item(start + i, domain)) for i in range(n)]
@@ -333,6 +361,7 @@ if __name__ == "__main__":
     test_validation()
     test_failsafe()
     test_queue()
+    asyncio.run(test_reject_probe())
     bench_validation()
     asyncio.run(test_upload())
     asyncio.run(test_commit_dedup_and_shutdown())

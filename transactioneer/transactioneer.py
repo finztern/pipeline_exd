@@ -68,6 +68,9 @@ DRAIN_SECONDS       = max(0.0, float(os.getenv("DRAIN_SECONDS", "10")))
 # Память об уже принятых (domain, external_id): повтор между батчами не оплачивается; 0 — выключено
 RECENT_DEDUP_MAX    = max(0, int(os.getenv("RECENT_DEDUP_MAX", "200000")))
 # Сколько дополнительных запросов можно потратить, чтобы найти элемент, из-за которого сервер отверг всю загрузку
+# Диагностика: сколько загрузок с отклонёнными элементами разобрать, чтобы найти, какие именно элементы отклоняет сервер.
+# Повторная отправка принятого безопасна (считается дубликатом), но запросов выходит много; 0 — выключено
+REJECT_PROBE_MAX    = max(0, int(os.getenv("REJECT_PROBE_MAX", "0")))
 SCHEMA_BISECT_MAX   = max(0, int(os.getenv("SCHEMA_BISECT_MAX", "30")))
 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
@@ -501,6 +504,9 @@ class SendQueue:
 _queue = SendQueue()
 _inflight: dict = {}
 _bg_tasks: list = []
+_probe_left = REJECT_PROBE_MAX
+_probe_tasks: set = set()
+_probe_sem = asyncio.Semaphore(1)
 
 
 def _remember(key: int) -> bool:
@@ -671,6 +677,12 @@ async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool =
             _stats["items_replayed"] += len(items)
         _record(accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
         _dom_outcome(items, accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
+        global _probe_left
+        if result.get("rejected_items", 0) and _probe_left > 0 and not replay:
+            _probe_left -= 1
+            t = asyncio.create_task(_probe(items))
+            _probe_tasks.add(t)
+            t.add_done_callback(_probe_tasks.discard)
         _dom_record(items, "s")
         _trace_items("t_done", items)
         return True
@@ -684,6 +696,38 @@ async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool =
         _stats["items_rejected_schema"] += len(items)
     _lose(items)
     return True
+
+
+async def _find_rejected(items: list) -> list:
+    """Делением пополам ищет элементы, которые сервер считает отклонёнными (его ответ — только счётчик)."""
+    res = await upload_to_api(items, MAIN_ADDRESS)
+    if not isinstance(res, dict) or not res.get("rejected_items", 0):
+        return []
+    if len(items) == 1:
+        return items
+    half = len(items) // 2
+    return await _find_rejected(items[:half]) + await _find_rejected(items[half:])
+
+
+async def _probe(items: list):
+    async with _probe_sem:
+        try:
+            bad = await _find_rejected(items)
+            rows = []
+            for i in bad:
+                d = orjson.loads(i.data)
+                try:
+                    del d["item"]["analysis"]["embedding"]       # длинный, для разбора не нужен
+                except Exception:
+                    pass
+                rows.append(orjson.dumps(d, default=str))
+                log.warning(f"🔎 сервер отклоняет: {i.domain} {i.eid} {str(d.get('item', {}).get('url'))[:120]}")
+            if rows and spool.enabled:
+                with open(os.path.join(SPOOL_DIR, "rejected_probe.log"), "ab") as f:
+                    f.write(b"\n".join(rows) + b"\n")
+            log.info(f"🔎 проба: из {len(items)} отклонено {len(bad)}")
+        except Exception:
+            log.exception("ошибка пробы отклонённых")
 
 
 async def _worker():
@@ -803,6 +847,7 @@ def _queue_snapshot() -> dict:
         "spool_enabled": spool.enabled,
         "spool_files": len(files),
         "spool_evicted_files": spool.evicted,
+        "reject_probes_left": _probe_left,
     }
 
 

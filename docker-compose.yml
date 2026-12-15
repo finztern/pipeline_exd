@@ -95,6 +95,7 @@ services:
       SPOOL_MAX_MB:        "${SPOOL_MAX_MB:-200}"
       SPOOL_RETRY_SECONDS: "${SPOOL_RETRY_SECONDS:-15}"
       DRAIN_SECONDS:       "${DRAIN_SECONDS:-10}"
+      REJECT_PROBE_MAX:    "${REJECT_PROBE_MAX:-0}"
       RECENT_DEDUP_MAX:    "${RECENT_DEDUP_MAX:-200000}"
       UPLOAD_API_URL:      "http://upload.exorde.network/v1/upload"
       UPLOAD_API_TIMEOUT:  "120"
