@@ -231,7 +231,9 @@ async def test_reject_probe():
         found = await tx._find_rejected([tx.make_item(i) for i in items])
         assert [i.eid for i in found] == ["t1_x3bad", "t1_x8bad"], found
     await runner.cleanup()
-    print("✔ проба: находит отклонённые элементы")
+    row = orjson.loads(tx._probe_row(tx.make_item(good())))
+    assert "embedding" not in row["analysis"] and row["item"]["external_id"], row
+    print("✔ проба: находит отклонённые элементы, в файл эмбеддинги не попадают")
 
 
 def test_queue():

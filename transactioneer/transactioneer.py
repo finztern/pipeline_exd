@@ -709,19 +709,21 @@ async def _find_rejected(items: list) -> list:
     return await _find_rejected(items[:half]) + await _find_rejected(items[half:])
 
 
+def _probe_row(i: Item) -> bytes:
+    d = orjson.loads(i.data)
+    if isinstance(d.get("analysis"), dict):
+        d["analysis"].pop("embedding", None)         # длинный, для разбора не нужен
+    return orjson.dumps(d, default=str)
+
+
 async def _probe(items: list):
     async with _probe_sem:
         try:
             bad = await _find_rejected(items)
             rows = []
             for i in bad:
-                d = orjson.loads(i.data)
-                try:
-                    del d["item"]["analysis"]["embedding"]       # длинный, для разбора не нужен
-                except Exception:
-                    pass
-                rows.append(orjson.dumps(d, default=str))
-                log.warning(f"🔎 сервер отклоняет: {i.domain} {i.eid} {str(d.get('item', {}).get('url'))[:120]}")
+                rows.append(_probe_row(i))
+                log.warning(f"🔎 сервер отклоняет: {i.domain} {i.eid} {str(orjson.loads(i.data).get('item', {}).get('url'))[:120]}")
             if rows and spool.enabled:
                 with open(os.path.join(SPOOL_DIR, "rejected_probe.log"), "ab") as f:
                     f.write(b"\n".join(rows) + b"\n")
