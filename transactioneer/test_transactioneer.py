@@ -284,7 +284,9 @@ async def test_upload():
     tx._backoff = lambda attempt: 0.01
     ok = (200, None)
 
+    tx._dom_out.clear()
     seen, r, st = await run_scenario([ok])
+    assert list(tx._dom_out.values()) == [[4, 4, 0, 0]], tx._dom_out
     assert seen == [4] and st["uploads_success"] == 1
 
     seen, r, st = await run_scenario([(400, {"error": "bad request"})])

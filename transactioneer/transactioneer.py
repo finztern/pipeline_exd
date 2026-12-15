@@ -109,6 +109,7 @@ RATE_WINDOWS = (("10m", 600), ("30m", 1800), ("60m", 3600))
 _dom_buckets: deque = deque()
 _dom_totals = {"s": Counter(), "x": Counter()}
 _DOM_MAX = 1000
+_dom_out: dict = {}            # домен -> [отправлено, принято, отклонено, дубликаты] по ответам сервера
 
 # Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
 # для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
@@ -354,6 +355,17 @@ def _dom_record(items: list, kind: str):
             domain = "other"
         _dom_buckets[-1][1][kind][domain] += 1
         _dom_totals[kind][domain] += 1
+
+
+def _dom_outcome(items: list, accepted: int, rejected: int, dups: int):
+    """При UPLOAD_SPLIT=domain в загрузке один домен, и счётчики сервера точно относятся к нему."""
+    domains = {i.domain for i in items}
+    d = next(iter(domains)) if len(domains) == 1 else "mixed"
+    if d not in _dom_out and len(_dom_out) >= _DOM_MAX:
+        d = "other"
+    row = _dom_out.setdefault(d, [0, 0, 0, 0])
+    for k, v in enumerate((len(items), accepted, rejected, dups)):
+        row[k] += v
 
 
 def _dom_snapshot() -> dict:
@@ -658,6 +670,7 @@ async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool =
         if replay:
             _stats["items_replayed"] += len(items)
         _record(accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
+        _dom_outcome(items, accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
         _dom_record(items, "s")
         _trace_items("t_done", items)
         return True
@@ -817,6 +830,10 @@ async def handle_stats(request: web.Request) -> web.Response:
         "totals": _totals,
         "rate": _rates(),
         "domains": _dom_snapshot(),
+        "domain_outcomes": {d: {"sent": r[0], "accepted": r[1], "rejected": r[2], "duplicates": r[3],
+                               "rejected_pct": round(100 * r[2] / r[0], 1) if r[0] else 0,
+                               "duplicates_pct": round(100 * r[3] / r[0], 1) if r[0] else 0}
+                            for d, r in _dom_out.items()},
         "route": routes.active_name(),
         "stats": _stats,
         "validation": _validation_snapshot(),
