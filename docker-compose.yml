@@ -193,7 +193,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   bpipe_2:
@@ -249,7 +249,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   bpipe_3:
@@ -305,7 +305,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   upipe:
@@ -402,7 +402,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_TRANSLATE:-0}"]
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8004/health"]
