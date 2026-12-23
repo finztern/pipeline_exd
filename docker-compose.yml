@@ -97,6 +97,8 @@ services:
       DRAIN_SECONDS:       "${DRAIN_SECONDS:-10}"
       REJECT_PROBE_MAX:    "${REJECT_PROBE_MAX:-0}"
       SAMPLE_MAX:          "${SAMPLE_MAX:-0}"
+      CLASSIFY_MAX:        "${CLASSIFY_MAX:-0}"
+      CLASSIFY_DOMAIN:     "${CLASSIFY_DOMAIN:-}"
       SAMPLE_LANG:         "${SAMPLE_LANG:-}"
       SAMPLE_DOMAIN:       "${SAMPLE_DOMAIN:-}"
       RECENT_DEDUP_MAX:    "${RECENT_DEDUP_MAX:-200000}"

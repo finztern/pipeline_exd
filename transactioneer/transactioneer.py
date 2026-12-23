@@ -75,6 +75,10 @@ REJECT_PROBE_MAX    = max(0, int(os.getenv("REJECT_PROBE_MAX", "0")))
 SAMPLE_MAX          = max(0, int(os.getenv("SAMPLE_MAX", "0")))
 SAMPLE_LANG         = os.getenv("SAMPLE_LANG", "").strip().lower()
 SAMPLE_DOMAIN       = os.getenv("SAMPLE_DOMAIN", "").strip().lower()
+# Сравнение: первые N элементов указанного домена отправляются по одному, ответ сервера (принят / дубль / отклонён)
+# записывается в SPOOL_DIR/classified.log. Узнать это можно только при первой отправке, потом всё станет дублями
+CLASSIFY_MAX        = max(0, int(os.getenv("CLASSIFY_MAX", "0")))
+CLASSIFY_DOMAIN     = os.getenv("CLASSIFY_DOMAIN", "").strip().lower()
 SCHEMA_BISECT_MAX   = max(0, int(os.getenv("SCHEMA_BISECT_MAX", "30")))
 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
@@ -510,6 +514,7 @@ _inflight: dict = {}
 _bg_tasks: list = []
 _probe_left = REJECT_PROBE_MAX
 _sample_left = SAMPLE_MAX
+_classify_left = CLASSIFY_MAX if CLASSIFY_DOMAIN else 0
 _probe_tasks: set = set()
 _probe_sem = asyncio.Semaphore(1)
 
@@ -661,7 +666,7 @@ async def upload_to_api(items: list, main_address: str):
     return _RETRY
 
 
-async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool = False) -> bool:
+async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool = False, outcome: Optional[list] = None) -> bool:
     """True — с чанком закончено (отправлен или отброшен окончательно); False — надо повторить позже."""
     budget = [SCHEMA_BISECT_MAX] if budget is None else budget
     result = await upload_to_api(items, MAIN_ADDRESS)
@@ -682,6 +687,8 @@ async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool =
             _stats["items_replayed"] += len(items)
         _record(accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
         _dom_outcome(items, accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
+        if outcome is not None:
+            outcome.append(result)
         global _probe_left
         if result.get("rejected_items", 0) and _probe_left > 0 and not replay:
             _probe_left -= 1
@@ -768,6 +775,43 @@ async def _probe(items: list):
             log.exception("ошибка пробы отклонённых")
 
 
+def _status(res) -> str:
+    if not isinstance(res, dict):
+        return "not_sent"
+    if res.get("rejected_items", 0):
+        return "rejected"
+    if res.get("duplicate_items", 0):
+        return "duplicate"
+    return "accepted" if res.get("filtered_items", 0) else "unknown"
+
+
+async def _classify_send(chunk: list):
+    global _classify_left
+    n = min(len(chunk), _classify_left)
+    head, tail = chunk[:n], chunk[n:]
+    _classify_left -= n
+    sem = asyncio.Semaphore(4)
+    rows = []
+
+    async def one(it: Item):
+        async with sem:
+            out: list = []
+            await _send_chunk([it], outcome=out)
+            row = orjson.loads(_probe_row(it))
+            rows.append(orjson.dumps({"status": _status(out[0] if out else None), **row}, default=str))
+
+    await asyncio.gather(*(one(it) for it in head))
+    if rows and spool.enabled:
+        try:
+            with open(os.path.join(SPOOL_DIR, "classified.log"), "ab") as f:
+                f.write(b"\n".join(rows) + b"\n")
+        except OSError as e:
+            log.error(f"не удалось записать classified.log: {e}")
+    log.info(f"🔬 классификация: {n} элементов по одному, осталось {_classify_left}")
+    if tail:
+        await _send_chunk(tail)
+
+
 async def _worker():
     while True:
         while not _queue.size:
@@ -777,7 +821,10 @@ async def _worker():
         token = object()
         _inflight[token] = chunk        # при отмене чанк остаётся здесь и уходит в спул
         try:
-            await _send_chunk(chunk)
+            if _classify_left and chunk[0].domain == CLASSIFY_DOMAIN:
+                await _classify_send(chunk)
+            else:
+                await _send_chunk(chunk)
         except Exception:
             log.exception("ошибка отправки чанка")
             if not await _to_spool(chunk):
@@ -889,6 +936,7 @@ def _queue_snapshot() -> dict:
         "spool_evicted_files": spool.evicted,
         "reject_probes_left": _probe_left,
         "sample_left": _sample_left,
+        "classify_left": _classify_left,
     }
 
 

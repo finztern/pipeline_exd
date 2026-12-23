@@ -236,6 +236,45 @@ async def test_reject_probe():
     print("✔ проба: находит отклонённые элементы, в файл эмбеддинги не попадают")
 
 
+async def test_classify():
+    """Сервер: «dup» в external_id — дубль, «bad» — отклонён, остальное принято."""
+    async def handler(request: web.Request):
+        env = orjson.loads((await request.post())["file"].file.read())
+        ids = [i["item"]["external_id"] for i in env["items"]]
+        dup = sum(x.endswith("dup") for x in ids)
+        rej = sum(x.endswith("bad") for x in ids)
+        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": len(ids) - dup - rej,
+                                  "rejected_items": rej, "duplicate_items": dup, "processing_time_ms": 1})
+
+    app = web.Application()
+    app.router.add_post("/v1/upload", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    tx.UPLOAD_API_URL = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1/upload"
+    tx._stop_reason = ""
+    for f in ("classified.log",):
+        try:
+            os.remove(os.path.join(tx.SPOOL_DIR, f))
+        except OSError:
+            pass
+    items = [good(i) for i in range(6)]
+    items[1]["item"]["external_id"] = "t1_1dup"
+    items[2]["item"]["external_id"] = "t1_2bad"
+    tx._classify_left = 4
+    async with ClientSession() as s:
+        tx.routes = FakeRoutes(FakeRoute(s))
+        await tx._classify_send([tx.make_item(i) for i in items])
+    rows = [orjson.loads(x) for x in open(os.path.join(tx.SPOOL_DIR, "classified.log"), "rb").read().splitlines()]
+    got = sorted((r["item"]["external_id"], r["status"]) for r in rows)
+    assert len(rows) == 4 and tx._classify_left == 0, got
+    assert ("t1_1dup", "duplicate") in got and ("t1_2bad", "rejected") in got, got
+    assert sum(st == "accepted" for _, st in got) == 2 and all("embedding" not in r["analysis"] for r in rows), got
+    await runner.cleanup()
+    print("✔ классификация: принят / дубль / отклонён по каждому элементу")
+
+
 def test_sample():
     tx._sample_left, tx.SAMPLE_LANG, tx.SAMPLE_DOMAIN = 2, "ru", ""
     for f in tx.spool.files():
@@ -377,6 +416,7 @@ async def test_upload():
 if __name__ == "__main__":
     test_validation()
     test_failsafe()
+    asyncio.run(test_classify())
     test_sample()
     test_queue()
     asyncio.run(test_reject_probe())
