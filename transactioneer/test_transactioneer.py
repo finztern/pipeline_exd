@@ -236,6 +236,21 @@ async def test_reject_probe():
     print("✔ проба: находит отклонённые элементы, в файл эмбеддинги не попадают")
 
 
+def test_sample():
+    tx._sample_left, tx.SAMPLE_LANG, tx.SAMPLE_DOMAIN = 2, "ru", ""
+    for f in tx.spool.files():
+        tx.spool.remove(f)
+    a, b = good(1), good(2)
+    a["item"]["language"], b["item"]["language"] = "ru", "en"
+    tx._sample([b, a, dict(a), dict(a)])
+    import os
+    rows = [orjson.loads(x) for x in open(os.path.join(tx.SPOOL_DIR, "sample.log"), "rb").read().splitlines()]
+    assert len(rows) == 2 and all(r["item"]["language"] == "ru" and "embedding" not in r["analysis"] for r in rows), rows
+    assert tx._sample_left == 0
+    tx.SAMPLE_LANG = ""
+    print("✔ дамп: фильтр по языку, лимит, без эмбеддингов")
+
+
 def test_queue():
     def mk(n, domain, start=0):
         return [tx.make_item(dom_item(start + i, domain)) for i in range(n)]
@@ -362,6 +377,7 @@ async def test_upload():
 if __name__ == "__main__":
     test_validation()
     test_failsafe()
+    test_sample()
     test_queue()
     asyncio.run(test_reject_probe())
     bench_validation()

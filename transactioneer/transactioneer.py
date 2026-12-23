@@ -71,6 +71,10 @@ RECENT_DEDUP_MAX    = max(0, int(os.getenv("RECENT_DEDUP_MAX", "200000")))
 # Диагностика: сколько загрузок с отклонёнными элементами разобрать, чтобы найти, какие именно элементы отклоняет сервер.
 # Повторная отправка принятого безопасна (считается дубликатом), но запросов выходит много; 0 — выключено
 REJECT_PROBE_MAX    = max(0, int(os.getenv("REJECT_PROBE_MAX", "0")))
+# Дамп отправляемых элементов в SPOOL_DIR/sample.log (без эмбеддингов): сколько штук и по какому фильтру
+SAMPLE_MAX          = max(0, int(os.getenv("SAMPLE_MAX", "0")))
+SAMPLE_LANG         = os.getenv("SAMPLE_LANG", "").strip().lower()
+SAMPLE_DOMAIN       = os.getenv("SAMPLE_DOMAIN", "").strip().lower()
 SCHEMA_BISECT_MAX   = max(0, int(os.getenv("SCHEMA_BISECT_MAX", "30")))
 
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
@@ -505,6 +509,7 @@ _queue = SendQueue()
 _inflight: dict = {}
 _bg_tasks: list = []
 _probe_left = REJECT_PROBE_MAX
+_sample_left = SAMPLE_MAX
 _probe_tasks: set = set()
 _probe_sem = asyncio.Semaphore(1)
 
@@ -709,6 +714,37 @@ async def _find_rejected(items: list) -> list:
     return await _find_rejected(items[:half]) + await _find_rejected(items[half:])
 
 
+def _sample_row(it: dict) -> bytes:
+    d = dict(it)
+    if isinstance(d.get("analysis"), dict):
+        d["analysis"] = {k: v for k, v in d["analysis"].items() if k != "embedding"}
+    return orjson.dumps(d, default=str)
+
+
+def _sample(valid: list):
+    global _sample_left
+    rows = []
+    for it in valid:
+        if len(rows) >= _sample_left:
+            break
+        try:
+            item = it["item"]
+            if SAMPLE_LANG and str(item.get("language", "")).lower() != SAMPLE_LANG:
+                continue
+            if SAMPLE_DOMAIN and str(item.get("domain", "")).lower() != SAMPLE_DOMAIN:
+                continue
+            rows.append(_sample_row(it))
+        except Exception:
+            continue
+    if rows and spool.enabled:
+        try:
+            with open(os.path.join(SPOOL_DIR, "sample.log"), "ab") as f:
+                f.write(b"\n".join(rows) + b"\n")
+            _sample_left -= len(rows)
+        except OSError as e:
+            log.error(f"не удалось записать sample.log: {e}")
+
+
 def _probe_row(i: Item) -> bytes:
     d = orjson.loads(i.data)
     if isinstance(d.get("analysis"), dict):
@@ -822,6 +858,8 @@ async def handle_commit(request: web.Request) -> web.Response:
     if dropped:
         _stats["items_dropped_validation"] += dropped
         log.warning(f"🧹 валидация: отброшено {dropped} из {n}")
+    if _sample_left:
+        _sample(valid)
     ready = []
     for it in valid:
         item = make_item(it)
@@ -850,6 +888,7 @@ def _queue_snapshot() -> dict:
         "spool_files": len(files),
         "spool_evicted_files": spool.evicted,
         "reject_probes_left": _probe_left,
+        "sample_left": _sample_left,
     }
 
 
