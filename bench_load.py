@@ -538,7 +538,7 @@ def main():
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--texts", help="файл с английскими строками (синтетика без корпуса)")
     ap.add_argument("--corpus", help="корпус реальных текстов (tools/bench_corpus.py)")
-    ap.add_argument("--non-en-pct", type=float, default=0.0, help="доля неанглийских комментариев, % (нужен --corpus)")
+    ap.add_argument("--non-en-pct", type=float, default=0.0, help="доля неанглийских комментариев, %% (нужен --corpus)")
     ap.add_argument("--translate", action="store_true", help="не отключать перевод (включается сам при --non-en-pct > 0)")
     ap.add_argument("--current", action="store_true", help="проверить только текущую конфигурацию из .env, без перебора")
     ap.add_argument("--dry-run", action="store_true", help="только показать корпус и пример данных, Docker не трогать")
