@@ -187,6 +187,7 @@ _stats = {
 _dom_buckets: deque = deque()
 _dom_totals = {"r": Counter(), "f": Counter()}
 _DOM_MAX = 1000
+_dom_out: dict = {}     # домен -> Counter исходов _process_item (OK, filtered_old, filtered_lang, ...)
 _langs_seen: Counter = Counter()
 _foreign_reasons: Counter = Counter()
 _tr_state = {"ok": False, "fill": 1.0, "qmax": 1, "installed": frozenset()}
@@ -247,6 +248,16 @@ def _dom_record(domain: str, kind: str):
     _dom_totals[kind][domain] += 1
 
 
+def _dom_outcome(domain: str, outcome: str):
+    domain = (domain or "unknown").strip().lower()[:100] or "unknown"
+    row = _dom_out.get(domain)
+    if row is None:
+        if len(_dom_out) >= _DOM_MAX:
+            domain = "other"
+        row = _dom_out.setdefault(domain, Counter())
+    row[outcome] += 1
+
+
 def _dom_snapshot() -> dict:
     now_min = int(time.time() // 60)
     up = max(60.0, time.time() - _started)
@@ -258,7 +269,8 @@ def _dom_snapshot() -> dict:
                 r.update(d["r"])
                 f.update(d["f"])
         wins[name] = {"r": dict(r), "f": dict(f), "window_s": int(min(m * 60, up))}
-    return {"totals": {"r": dict(_dom_totals["r"]), "f": dict(_dom_totals["f"])}, "windows": wins}
+    return {"totals": {"r": dict(_dom_totals["r"]), "f": dict(_dom_totals["f"])}, "windows": wins,
+            "outcomes": {d: dict(c) for d, c in _dom_out.items()}}
 
 
 def _norm_lang(lang: str) -> str:
@@ -978,6 +990,23 @@ def _trace(stage: str, eid) -> None:
 
 
 async def _process_item(item) -> str:
+    """Обёртка: считает исход обработки по доменам (domains.outcomes в /stats), чтобы видно было, на чём отсеивается домен."""
+    try:
+        outcome = await _process_item_impl(item)
+    except Exception:
+        try:
+            _dom_outcome(item.get("domain", "") if isinstance(item, dict) else "", "exception")
+        except Exception:
+            pass
+        raise
+    try:
+        _dom_outcome(item.get("domain", "") if isinstance(item, dict) else "", outcome)
+    except Exception:
+        pass
+    return outcome
+
+
+async def _process_item_impl(item) -> str:
     if not isinstance(item, dict) or not isinstance(item.get("content", ""), str):
         return "invalid_item"
 

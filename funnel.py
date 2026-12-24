@@ -8,6 +8,7 @@ import urllib.request
 COLLECTOR = "http://localhost:9000"
 BPIPES = [("bpipe", 7995), ("bpipe_2", 7996), ("bpipe_3", 7997)]
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 30.0
+DOMAIN = sys.argv[2].lower() if len(sys.argv) > 2 else ""      # python3 funnel.py 60 x.com — подробно по одному домену
 
 
 def get(url):
@@ -38,6 +39,8 @@ def snap():
         "u": c.get("upipe", {}).get("stats", {}),
         "tx": c.get("exorde", {}).get("totals", {}),
         "dom": c.get("domains", {}).get("totals", {}),
+        "out": c.get("domains", {}).get("outcomes", {}),
+        "sent": c.get("exorde", {}).get("domains", {}).get("totals", {}).get("s", {}),
         "b": bpipe_stats(),
     }
 
@@ -100,3 +103,28 @@ for dom in sorted(db.get("r", {}), key=lambda x: -(db["r"][x] - da.get("r", {}).
     f = db.get("f", {}).get(dom, 0) - da.get("f", {}).get(dom, 0)
     if r:
         print(f"  {dom:<28}{r:>6} → {f:<6} {pct(f, r)}")
+
+print("\n── исходы в collector по доменам (за окно) ──")
+oa, ob = a["out"], b["out"]
+if not ob:
+    print("  collector не отдаёт domains.outcomes (нужна версия ветки с этим счётчиком)")
+for dom in sorted(ob, key=lambda x: -sum(ob[x].values()))[:15]:
+    if DOMAIN and dom != DOMAIN:
+        continue
+    delta = {k: v - oa.get(dom, {}).get(k, 0) for k, v in ob[dom].items()}
+    delta = {k: v for k, v in delta.items() if v}
+    if delta:
+        total = sum(delta.values())
+        parts = ", ".join(f"{k}={v} ({v / total * 100:.0f}%)" for k, v in sorted(delta.items(), key=lambda x: -x[1]))
+        print(f"  {dom:<24}{total:>6}: {parts}")
+
+print("\n── ушло из пайплайна в сеть (transactioneer), по доменам, за окно ──")
+sa, sb = a["sent"], b["sent"]
+for dom in sorted(sb, key=lambda x: -(sb[x] - sa.get(x, 0))):
+    if DOMAIN and dom != DOMAIN:
+        continue
+    v = sb[dom] - sa.get(dom, 0)
+    if v:
+        print(f"  {dom:<24}{v:>6}")
+if DOMAIN and not any(sb.get(DOMAIN, 0) - sa.get(DOMAIN, 0) for _ in (0,)):
+    print(f"  по {DOMAIN} за окно ничего не ушло")
