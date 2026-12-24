@@ -138,7 +138,7 @@ ROMANCE     = "Helsinki-NLP/opus-mt-ROMANCE-en"
 GROUPS = {
     "lt": "bat", "hr": "sla", "sl": "sla", "sr": "sla", "bs": "sla", "no": "gmq", "nb": "gmq", "nn": "gmq",
     "gu": "inc", "pa": "inc", "ne": "inc", "kn": "dra", "ta": "dra", "te": "dra", "he": "afa",
-    "so": "cus", "sw": "bnt", "el": "grk",
+    "so": "cus", "sw": "bnt", "el": "grk", "fa": "iir",
 }
 DEDICATED = set()
 OPUS_FALLBACK = os.getenv("OPUS_FALLBACK", "Helsinki-NLP/opus-mt-mul-en").strip()
