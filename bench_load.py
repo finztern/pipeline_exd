@@ -428,7 +428,7 @@ def wait_healthy(names, timeout=1200):
     return not pending
 
 
-def apply_config(cfg, base_env, translate=False):
+def apply_config(cfg, base_env, translate=False, keep_buffer=False):
     if cfg.get("current"):
         cfg = dict(cfg, replicas=int(base_env.get("BPIPE_REPLICAS") or 1), workers=int(base_env.get("UPIPE_WORKERS") or 4),
                    batch=None, hf=None)
@@ -442,6 +442,8 @@ def apply_config(cfg, base_env, translate=False):
     }
     if not translate:
         env.update({"GPU_TRANSLATOR_URL": "", "TRANSLATE": "false"})
+    if not keep_buffer:
+        env["BPIPE_BUFFER_DOMAINS"] = ""     # буферные домены bpipe обрабатывает только при пустых остальных очередях, тест бы голодал
     if cfg["batch"]:
         env["FIXED_BATCH_SIZE"] = str(cfg["batch"])
     if cfg["hf"]:
@@ -541,6 +543,7 @@ def main():
     ap.add_argument("--non-en-pct", type=float, default=0.0, help="доля неанглийских комментариев, %% (нужен --corpus)")
     ap.add_argument("--translate", action="store_true", help="не отключать перевод (включается сам при --non-en-pct > 0)")
     ap.add_argument("--current", action="store_true", help="проверить только текущую конфигурацию из .env, без перебора")
+    ap.add_argument("--keep-buffer", action="store_true", help="не сбрасывать BPIPE_BUFFER_DOMAINS (по умолчанию в тесте буферизация доменов выключена)")
     ap.add_argument("--dry-run", action="store_true", help="только показать корпус и пример данных, Docker не трогать")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--external-stack", action="store_true", help="не трогать docker: гонять нагрузку на уже поднятый collector:9000 и sink:18002")
@@ -601,6 +604,7 @@ def main():
             print("Если скрипт убить жёстко (kill -9), вернуть боевую систему так: "
                   "docker rm -f transactioneer; docker rename transactioneer_real_bench transactioneer; ./run.sh up -d --force-recreate")
             mock_state = install_mock()
+            warn_parsers()
             time.sleep(2)
         sink.start()
         for cfg in cfgs:
@@ -608,7 +612,7 @@ def main():
             if args.external_stack:
                 bpipes = []
             else:
-                bpipes = apply_config(cfg, envs, translate)
+                bpipes = apply_config(cfg, envs, translate, args.keep_buffer)
                 if not bpipes:
                     out("  конфигурация не поднялась, пропускаю")
                     continue
@@ -624,7 +628,7 @@ def main():
                 out("  прогрев...")
                 warm = run_step(30, 15, gen, sink, poller, args, limits, "прогрев", record=False)
                 if warm["arrived_frac"] == 0:
-                    explain_no_arrivals(sink, bpipes)
+                    explain_no_arrivals(sink, bpipes, gen)
                     out("  при малой нагрузке ничего не дошло до заглушки: тест остановлен (дальше цифры были бы бессмысленны)")
                     continue
                 if corpus or translate:
@@ -678,6 +682,14 @@ def dry_run(args, corpus):
         print(json.dumps(it, ensure_ascii=False)[:300])
 
 
+def warn_parsers():
+    _, names = ba.sh(["docker", "ps", "--format", "{{.Names}}"])
+    found = [n for n in names.split() if "parser" in n or "scraper" in n]
+    if found:
+        out("ВНИМАНИЕ: работают парсеры, они шлют боевые данные в тот же collector и искажают тест:\n  " + ", ".join(found) +
+            "\n  остановить: docker stop " + " ".join(found) + "\n  вернуть после теста: docker start " + " ".join(found))
+
+
 def check_mock(bpipes):
     """Заглушка должна отвечать на хосте и быть видна из каждого bpipe, иначе тест бессмыслен (sink всегда 0)."""
     ok = False
@@ -700,9 +712,13 @@ def check_mock(bpipes):
     return True
 
 
-def explain_no_arrivals(sink, bpipes):
-    _, st, _ = sink.snapshot()
-    out(f"  до sink не дошло ничего. Статистика заглушки: {st or 'нет данных'}")
+def explain_no_arrivals(sink, bpipes, gen):
+    arr, st, _ = sink.snapshot()
+    with gen.lock:
+        sent = list(gen.sent)[:3]
+    out(f"  до sink не дошло ни одного элемента теста. Статистика заглушки: {st or 'нет данных'}")
+    out(f"  пример отправленных id: {sent}; пример пришедших в заглушку id: {list(arr)[:5]}")
+    out("  если пришедшие id чужие, в пайплайн идут данные боевых парсеров (остановите их на время теста)")
     for n, _p in bpipes:
         _, logs = ba.sh(["sh", "-c", f"docker logs --tail 400 {n} 2>&1"], timeout=30)
         lines = [l for l in logs.splitlines() if any(w in l.lower() for w in ("commit", "transactioneer", "error", "ошибк", "refused"))]
