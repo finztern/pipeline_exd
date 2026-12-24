@@ -612,6 +612,9 @@ def main():
                 if not bpipes:
                     out("  конфигурация не поднялась, пропускаю")
                     continue
+            if not args.external_stack and not check_mock(bpipes):
+                out("  проверка заглушки не пройдена, пропускаю конфигурацию")
+                continue
             tr_url = f"http://127.0.0.1:{envs.get('GPU_TRANSLATOR_HOST_PORT') or 8004}" if translate else None
             poller = Poller(bpipes, "http://127.0.0.1:9000", "http://127.0.0.1:5981", tr_url)
             poller.start()
@@ -620,6 +623,10 @@ def main():
             try:
                 out("  прогрев...")
                 warm = run_step(30, 15, gen, sink, poller, args, limits, "прогрев", record=False)
+                if warm["arrived_frac"] == 0:
+                    explain_no_arrivals(sink, bpipes)
+                    out("  при малой нагрузке ничего не дошло до заглушки: тест остановлен (дальше цифры были бы бессмысленны)")
+                    continue
                 if corpus or translate:
                     # часть реальных текстов законно не доходит (короткие, фильтры, политика переводчика): берём это как норму
                     gen.base_frac = min(1.0, max(0.3, warm["arrived_frac"]))
@@ -669,6 +676,37 @@ def dry_run(args, corpus):
     g = Generator(make_pool(100), "127.0.0.1", 9000, 0, 3, "dry", corpus, args.non_en_pct)
     for it in g.make_batch():
         print(json.dumps(it, ensure_ascii=False)[:300])
+
+
+def check_mock(bpipes):
+    """Заглушка должна отвечать на хосте и быть видна из каждого bpipe, иначе тест бессмыслен (sink всегда 0)."""
+    ok = False
+    for _ in range(20):
+        if ba.http_json(f"http://127.0.0.1:{SINK_PORT}/bench/drain", timeout=3) is not None:
+            ok = True
+            break
+        time.sleep(1)
+    if not ok:
+        _, logs = ba.sh(["sh", "-c", f"docker logs --tail 15 {MOCK_NAME} 2>&1"])
+        _, ps = ba.sh(["docker", "ps", "-a", "--filter", f"name=^{MOCK_NAME}$", "--format", "{{.Status}}"])
+        out(f"  заглушка transactioneer не отвечает на 127.0.0.1:{SINK_PORT} (статус контейнера: {ps.strip() or 'нет'}). Лог заглушки:\n{logs}")
+        return False
+    for n, _p in bpipes:
+        rc, code = ba.sh(["docker", "exec", n, "curl", "-s", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}", f"http://{MOCK_NAME}:8002/"])
+        if code.strip() != "200":
+            out(f"  из контейнера {n} заглушка недоступна по адресу http://{MOCK_NAME}:8002/ (ответ: {code.strip() or rc}); "
+                f"bpipe и заглушка, видимо, в разных docker-сетях")
+            return False
+    return True
+
+
+def explain_no_arrivals(sink, bpipes):
+    _, st, _ = sink.snapshot()
+    out(f"  до sink не дошло ничего. Статистика заглушки: {st or 'нет данных'}")
+    for n, _p in bpipes:
+        _, logs = ba.sh(["sh", "-c", f"docker logs --tail 400 {n} 2>&1"], timeout=30)
+        lines = [l for l in logs.splitlines() if any(w in l.lower() for w in ("commit", "transactioneer", "error", "ошибк", "refused"))]
+        out(f"  {n}: последние строки про отправку/ошибки:\n    " + "\n    ".join(lines[-6:] or ["(нет)"]))
 
 
 def uuid_tag():
