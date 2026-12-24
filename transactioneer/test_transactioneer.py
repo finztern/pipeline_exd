@@ -5,6 +5,7 @@ import copy
 import os
 import random
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -12,6 +13,7 @@ import orjson
 from aiohttp import ClientSession, web
 
 os.environ.setdefault("MAIN_ADDRESS", "0x" + "ab" * 20)
+os.environ.setdefault("SPOOL_DIR", tempfile.mkdtemp())
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import transactioneer as tx  # noqa: E402
 
@@ -190,7 +192,9 @@ async def run_scenario(script):
         tx._stats[k] = 0
     async with ClientSession() as s:
         tx.routes = FakeRoutes(FakeRoute(s))
-        await tx._send_chunk([good(i) for i in range(4)])
+        for f in tx.spool.files():
+            tx.spool.remove(f)
+        await tx._send_chunk([tx.make_item(good(i)) for i in range(4)])
     await runner.cleanup()
     return seen, tx.routes, dict(tx._stats)
 
@@ -202,74 +206,141 @@ def dom_item(i, domain):
     return it
 
 
-def test_split():
-    mix = [dom_item(1, "reddit.com"), dom_item(2, "threads.net"), dom_item(3, "reddit.com"), dom_item(4, "vk.com"),
-           dom_item(5, "Reddit.com"), dom_item(6, "threads.net")]
-    broken = {"item": {}, "analysis": {}}                       # без домена: не должен ронять разбивку
-    old = tx.UPLOAD_SPLIT
-    tx.UPLOAD_SPLIT, tx.UPLOAD_MAX_ITEMS = "domain", 100
-    ch = tx.make_chunks(mix + [broken])
-    names = [{tx._domain_of(x) for x in c} for c in ch]
-    assert all(len(n) == 1 for n in names), names                # каждая загрузка — один домен
-    assert [len(c) for c in ch] == [3, 2, 1, 1] and names[0] == {"reddit.com"} and names[3] == {"unknown"}
-    assert [x["item"]["external_id"] for x in ch[0]] == ["id1", "id3", "id5"]          # порядок внутри домена сохранён
-    assert sum(len(c) for c in ch) == 7
-    big = [dom_item(i, "reddit.com") for i in range(250)] + [dom_item(900, "vk.com")]
-    assert [len(c) for c in tx.make_chunks(big)] == [100, 100, 50, 1]                      # группа режется по UPLOAD_MAX_ITEMS
-    tx.UPLOAD_SPLIT = "none"
-    assert [len(c) for c in tx.make_chunks(mix)] == [6]                                     # один батч на всё
-    assert [len(c) for c in tx.make_chunks(big)] == [100, 100, 51]
-    assert tx.make_chunks([]) == [[]] or tx.make_chunks([]) == []
-    tx.UPLOAD_SPLIT = old
-    print("✔ разбивка: по доменам (чистые группы, порядок, нарезка по 100), режим none — один батч, битые элементы не ломают")
-
-
-async def test_split_parallel():
-    from aiohttp.test_utils import TestClient, TestServer
-    state = {"inflight": 0, "max": 0, "sizes": []}
-
+async def test_reject_probe():
+    """Сервер отклоняет элементы с external_id на «bad»; проба должна назвать именно их."""
     async def handler(request: web.Request):
-        form = await request.post()
-        env = orjson.loads(form["file"].file.read())
-        domains = {i["item"]["domain"] for i in env["items"]}
-        assert len(domains) == 1, domains                         # на сервер уходит один домен за загрузку
-        state["inflight"] += 1
-        state["max"] = max(state["max"], state["inflight"])
-        state["sizes"].append((domains.pop(), len(env["items"])))
-        await asyncio.sleep(0.3)
-        state["inflight"] -= 1
-        n = len(env["items"])
-        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": n, "rejected_items": 0,
-                                  "duplicate_items": 0, "processing_time_ms": 1})
+        env = orjson.loads((await request.post())["file"].file.read())
+        rej = sum(1 for i in env["items"] if i["item"]["external_id"].endswith("bad"))
+        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": len(env["items"]) - rej,
+                                  "rejected_items": rej, "duplicate_items": 0, "processing_time_ms": 1})
 
-    up = TestServer(web.Application(client_max_size=10**7))
-    up.app.router.add_post("/v1/upload", handler)
-    await up.start_server()
-    tx.UPLOAD_API_URL = f"http://127.0.0.1:{up.port}/v1/upload"
-    async with ClientSession() as sess:
-        tx.routes = FakeRoutes(FakeRoute(sess))
-        tx.UPLOAD_SPLIT, tx.UPLOAD_MAX_ITEMS = "domain", 100
-        tx._upload_sem = asyncio.Semaphore(tx.UPLOAD_CONCURRENCY * tx.UPLOAD_SPLIT_CONC_MULT)
-        tx._stop_reason = ""
-        app = web.Application(client_max_size=500 * 1024 * 1024)
-        app.router.add_post("/commit", tx.handle_commit)
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        batch = [dom_item(i, d) for i, d in enumerate(["reddit.com"] * 6 + ["threads.net"] * 4 + ["vk.com"] * 3 + ["x.com"] * 2)]
-        t0 = time.monotonic()
-        r = await client.post("/commit", data=orjson.dumps(batch))
-        t_resp = time.monotonic() - t0
-        assert r.status == 200 and t_resp < 0.15, t_resp            # ответ bpipe не ждёт загрузок
-        while tx._active_tasks and any(not t.done() for t in tx._active_tasks):
-            await asyncio.sleep(0.02)
-        total = time.monotonic() - t0
-        assert sorted(state["sizes"]) == [("reddit.com", 6), ("threads.net", 4), ("vk.com", 3), ("x.com", 2)], state["sizes"]
-        assert state["max"] == 4 and total < 0.3 * 2, (state["max"], total)   # 4 загрузки одновременно, а не по очереди
-        # режим none: одна загрузка на всё, но на сервере домены смешаны — проверка handler'а отключаем
-        await client.close()
-    await up.close()
-    print(f"✔ загрузки разных доменов идут одновременно (макс. параллельно {state['max']}, всё за {total:.2f}с при 0.3с на загрузку); "
-          f"ответ bpipe за {t_resp * 1000:.0f} мс")
+    app = web.Application()
+    app.router.add_post("/v1/upload", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    tx.UPLOAD_API_URL = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1/upload"
+    tx._stop_reason = ""
+    tx._probe_left = 1
+    items = [good(i) for i in range(10)]
+    items[3]["item"]["external_id"] = "t1_x3bad"
+    items[8]["item"]["external_id"] = "t1_x8bad"
+    async with ClientSession() as s:
+        tx.routes = FakeRoutes(FakeRoute(s))
+        found = await tx._find_rejected([tx.make_item(i) for i in items])
+        assert [i.eid for i in found] == ["t1_x3bad", "t1_x8bad"], found
+    await runner.cleanup()
+    row = orjson.loads(tx._probe_row(tx.make_item(good())))
+    assert "embedding" not in row["analysis"] and row["item"]["external_id"], row
+    print("✔ проба: находит отклонённые элементы, в файл эмбеддинги не попадают")
+
+
+async def test_classify():
+    """Сервер: «dup» в external_id — дубль, «bad» — отклонён, остальное принято."""
+    async def handler(request: web.Request):
+        env = orjson.loads((await request.post())["file"].file.read())
+        ids = [i["item"]["external_id"] for i in env["items"]]
+        dup = sum(x.endswith("dup") for x in ids)
+        rej = sum(x.endswith("bad") for x in ids)
+        return web.json_response({"status": "ok", "file_id": "f", "filtered_items": len(ids) - dup - rej,
+                                  "rejected_items": rej, "duplicate_items": dup, "processing_time_ms": 1})
+
+    app = web.Application()
+    app.router.add_post("/v1/upload", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    tx.UPLOAD_API_URL = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1/upload"
+    tx._stop_reason = ""
+    for f in ("classified.log",):
+        try:
+            os.remove(os.path.join(tx.SPOOL_DIR, f))
+        except OSError:
+            pass
+    items = [good(i) for i in range(6)]
+    items[1]["item"]["external_id"] = "t1_1dup"
+    items[2]["item"]["external_id"] = "t1_2bad"
+    tx._classify_left = 4
+    async with ClientSession() as s:
+        tx.routes = FakeRoutes(FakeRoute(s))
+        await tx._classify_send([tx.make_item(i) for i in items])
+    rows = [orjson.loads(x) for x in open(os.path.join(tx.SPOOL_DIR, "classified.log"), "rb").read().splitlines()]
+    got = sorted((r["item"]["external_id"], r["status"]) for r in rows)
+    assert len(rows) == 4 and tx._classify_left == 0, got
+    assert ("t1_1dup", "duplicate") in got and ("t1_2bad", "rejected") in got, got
+    assert sum(st == "accepted" for _, st in got) == 2 and all("embedding" not in r["analysis"] for r in rows), got
+    await runner.cleanup()
+    print("✔ классификация: принят / дубль / отклонён по каждому элементу")
+
+
+def test_sample():
+    tx._sample_left, tx.SAMPLE_LANG, tx.SAMPLE_DOMAIN = 2, "ru", ""
+    for f in tx.spool.files():
+        tx.spool.remove(f)
+    a, b = good(1), good(2)
+    a["item"]["language"], b["item"]["language"] = "ru", "en"
+    tx._sample([b, a, dict(a), dict(a)])
+    import os
+    rows = [orjson.loads(x) for x in open(os.path.join(tx.SPOOL_DIR, "sample.log"), "rb").read().splitlines()]
+    assert len(rows) == 2 and all(r["item"]["language"] == "ru" and "embedding" not in r["analysis"] for r in rows), rows
+    assert tx._sample_left == 0
+    tx.SAMPLE_LANG = ""
+    print("✔ дамп: фильтр по языку, лимит, без эмбеддингов")
+
+
+def test_queue():
+    def mk(n, domain, start=0):
+        return [tx.make_item(dom_item(start + i, domain)) for i in range(n)]
+
+    tx.UPLOAD_SPLIT, tx.UPLOAD_MAX_ITEMS = "domain", 100
+    q = tx.SendQueue()
+    q.put(mk(150, "reddit.com") + mk(2, "vk.com", 500))
+    q.put(mk(3, "vk.com", 600))
+    got = []
+    while q.size:
+        got.append([(i.domain, i.eid) for i in q.take()])
+    assert [len(c) for c in got] == [100, 5, 50], got            # vk слился из двух батчей и не ждал весь reddit
+    assert all(len({d for d, _ in c}) == 1 for c in got)
+    tx.UPLOAD_SPLIT = "none"
+    q.put(mk(3, "a.com") + mk(3, "b.com", 10))
+    assert len(q.take()) == 6 and q.take() == []
+    tx.UPLOAD_SPLIT = "domain"
+    print("✔ очередь: группы по доменам, слияние, лимит, справедливость")
+
+
+async def test_commit_dedup_and_shutdown():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def hang(items, main_address):
+        await asyncio.sleep(60)
+
+    orig, tx.upload_to_api = tx.upload_to_api, hang
+    tx._recent.clear()
+    tx._stop_reason = ""
+    for f in tx.spool.files():
+        tx.spool.remove(f)
+    for k in tx._stats:
+        tx._stats[k] = 0
+    app = web.Application(client_max_size=500 * 1024 * 1024)
+    app.router.add_post("/commit", tx.handle_commit)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    tx._queue = tx.SendQueue()
+    tx.start_workers()
+    batch = [good(i) for i in range(250)] + [dict(good(999), analysis={"x": 1})]
+    assert (await client.post("/commit", data=orjson.dumps(batch))).status == 200
+    assert (await client.post("/commit", data=orjson.dumps(batch[:10]))).status == 200
+    assert tx._stats["items_dup_recent"] == 10 and tx._stats["items_dropped_validation"] == 1
+    assert (await client.post("/commit", data=b"{bad")).status == 400
+    assert (await client.post("/commit", data=b"{}")).status == 400
+    await tx.stop_workers(0.1)
+    saved = sum(len(tx.spool.load(f)) for f in tx.spool.files())
+    assert saved == 250 and tx._stats["items_lost"] == 0, saved   # при остановке ничего не пропало
+    await client.close()
+    tx.upload_to_api = orig
+    print("✔ /commit: отброс битых, дедуп между батчами, при остановке всё на диске")
 
 
 def test_failsafe():
@@ -297,11 +368,13 @@ async def test_upload():
     tx._backoff = lambda attempt: 0.01
     ok = (200, None)
 
+    tx._dom_out.clear()
     seen, r, st = await run_scenario([ok])
+    assert list(tx._dom_out.values()) == [[4, 4, 0, 0]], tx._dom_out
     assert seen == [4] and st["uploads_success"] == 1
 
-    seen, r, st = await run_scenario([(400, {"error": "Schema validation failed: x"})])
-    assert seen == [4] and st["uploads_failed"] == 1, seen        # 400 не повторяем
+    seen, r, st = await run_scenario([(400, {"error": "bad request"})])
+    assert seen == [4] and st["uploads_failed"] == 1 and st["items_lost"] == 4, seen      # 400 не повторяем
 
     seen, r, st = await run_scenario([(422, {"error": "Field required"})])
     assert seen == [4], seen
@@ -321,7 +394,7 @@ async def test_upload():
     seen, r, st = await run_scenario([(403, {"error": "main_address is blocked"}), ok])
     assert seen == [4] and tx._stop_reason and st["uploads_failed"] == 1, (seen, tx._stop_reason)
     seen2 = []
-    res = await tx.upload_to_api([good()], tx.MAIN_ADDRESS)         # после блокировки запросов нет
+    res = await tx.upload_to_api([tx.make_item(good())], tx.MAIN_ADDRESS)         # после блокировки запросов нет
     assert res is None
     tx._stop_reason = ""
 
@@ -332,43 +405,22 @@ async def test_upload():
     assert seen == [4, 2, 2] and st["uploads_success"] == 2, (seen, st)   # 413 -> делим
 
     seen, r, st = await run_scenario([(500, {})])
-    assert seen == [4, 4, 4] and st["uploads_failed"] == 1          # MAX_RETRIES=3
+    assert seen == [4, 4, 4] and st["uploads_failed"] == 1 and st["items_spooled"] == 4 and len(tx.spool.files()) == 1
+
+    schema = (400, {"error": "Schema validation failed: x"})
+    seen, r, st = await run_scenario([schema, ok, schema, ok, schema])   # ищем плохой элемент, остальные уходят
+    assert st["items_accepted"] + st["items_rejected_schema"] == 4 and st["items_accepted"] >= 2, (seen, st)
     print("✔ политика повторов")
-
-
-async def test_commit_endpoint():
-    from aiohttp.test_utils import TestClient, TestServer
-    sent = []
-
-    async def fake_send(items, depth=0):
-        sent.append(len(items))
-
-    orig = tx._send_chunk
-    tx._send_chunk = fake_send
-    tx.UPLOAD_MAX_ITEMS = 100
-    app = web.Application(client_max_size=500 * 1024 * 1024)
-    app.router.add_post("/commit", tx.handle_commit)
-    client = TestClient(TestServer(app))
-    await client.start_server()
-    batch = [good(i) for i in range(250)] + [dict(good(999), analysis={"x": 1})]
-    r = await client.post("/commit", data=orjson.dumps(batch))
-    assert r.status == 200
-    await asyncio.sleep(0.05)
-    assert sorted(sent) == [50, 100, 100], sent                     # 250 валидных -> 100+100+50, 1 битый отброшен
-    assert tx._stats["items_dropped_validation"] >= 1
-    assert (await client.post("/commit", data=b"{bad")).status == 400
-    assert (await client.post("/commit", data=b"{}")).status == 400
-    await client.close()
-    tx._send_chunk = orig
-    print("✔ /commit: нарезка по 100, отброс битых, 400 на мусор")
 
 
 if __name__ == "__main__":
     test_validation()
     test_failsafe()
-    test_split()
+    asyncio.run(test_classify())
+    test_sample()
+    test_queue()
+    asyncio.run(test_reject_probe())
     bench_validation()
     asyncio.run(test_upload())
-    asyncio.run(test_split_parallel())
-    asyncio.run(test_commit_endpoint())
+    asyncio.run(test_commit_dedup_and_shutdown())
     print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ")

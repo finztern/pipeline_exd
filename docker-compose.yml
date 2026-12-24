@@ -91,6 +91,17 @@ services:
     logging: *default-logging
     environment:
       TRANSACTIONEER_PORT: "8002"
+      QUEUE_MAX_ITEMS:     "${QUEUE_MAX_ITEMS:-5000}"
+      SPOOL_MAX_MB:        "${SPOOL_MAX_MB:-200}"
+      SPOOL_RETRY_SECONDS: "${SPOOL_RETRY_SECONDS:-15}"
+      DRAIN_SECONDS:       "${DRAIN_SECONDS:-10}"
+      REJECT_PROBE_MAX:    "${REJECT_PROBE_MAX:-0}"
+      SAMPLE_MAX:          "${SAMPLE_MAX:-0}"
+      CLASSIFY_MAX:        "${CLASSIFY_MAX:-0}"
+      CLASSIFY_DOMAIN:     "${CLASSIFY_DOMAIN:-}"
+      SAMPLE_LANG:         "${SAMPLE_LANG:-}"
+      SAMPLE_DOMAIN:       "${SAMPLE_DOMAIN:-}"
+      RECENT_DEDUP_MAX:    "${RECENT_DEDUP_MAX:-200000}"
       UPLOAD_API_URL:      "http://upload.exorde.network/v1/upload"
       UPLOAD_API_TIMEOUT:  "120"
       UPLOAD_MAX_RETRIES:  "3"
@@ -126,6 +137,8 @@ services:
     volumes:
       - ./vpn.txt:/data/vpn.txt:ro
       - ./proxy.txt:/data/proxy.txt:ro
+      - ./spool:/data/spool
+    stop_grace_period: 20s
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8002/health"]
       interval: 10s
@@ -185,7 +198,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   bpipe_2:
@@ -241,7 +254,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   bpipe_3:
@@ -297,7 +310,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_BPIPE:-0}"]
               capabilities: [gpu]
 
   upipe:
@@ -394,7 +407,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${GPU_TRANSLATE:-0}"]
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8004/health"]

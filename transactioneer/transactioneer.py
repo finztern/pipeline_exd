@@ -9,12 +9,13 @@ import time
 import zlib
 from collections import Counter, deque
 from datetime import datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import orjson
 from aiohttp import web, ClientTimeout
 
 from route_manager import RouteManager, multipart_file, is_mangled
+from spool import Spool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,11 +57,35 @@ FAILSAFE_WINDOW     = max(20, int(os.getenv("VALIDATE_FAILSAFE_WINDOW", "200")))
 FAILSAFE_RATIO      = float(os.getenv("VALIDATE_FAILSAFE_RATIO", "0.9"))
 FAILSAFE_BYPASS_S   = max(10, int(os.getenv("VALIDATE_FAILSAFE_BYPASS_SECONDS", "120")))
 
+# Очередь в памяти: всё, что не помещается, уходит на диск (а не растёт в RAM без предела)
+QUEUE_MAX_ITEMS     = max(UPLOAD_MAX_ITEMS, int(os.getenv("QUEUE_MAX_ITEMS", "5000")))
+UPLOAD_MAX_BYTES    = int(os.getenv("UPLOAD_MAX_BYTES", str(45 * 1024 * 1024)))   # лимит сервера 50 МБ
+# Дисковый буфер неотправленного; SPOOL_MAX_MB=0 — выключен
+SPOOL_DIR           = os.getenv("SPOOL_DIR", "/data/spool")
+SPOOL_MAX_MB        = max(0, int(os.getenv("SPOOL_MAX_MB", "200")))
+SPOOL_RETRY_S       = max(1.0, float(os.getenv("SPOOL_RETRY_SECONDS", "15")))
+DRAIN_SECONDS       = max(0.0, float(os.getenv("DRAIN_SECONDS", "10")))
+# Память об уже принятых (domain, external_id): повтор между батчами не оплачивается; 0 — выключено
+RECENT_DEDUP_MAX    = max(0, int(os.getenv("RECENT_DEDUP_MAX", "200000")))
+# Сколько дополнительных запросов можно потратить, чтобы найти элемент, из-за которого сервер отверг всю загрузку
+# Диагностика: сколько загрузок с отклонёнными элементами разобрать, чтобы найти, какие именно элементы отклоняет сервер.
+# Повторная отправка принятого безопасна (считается дубликатом), но запросов выходит много; 0 — выключено
+REJECT_PROBE_MAX    = max(0, int(os.getenv("REJECT_PROBE_MAX", "0")))
+# Дамп отправляемых элементов в SPOOL_DIR/sample.log (без эмбеддингов): сколько штук и по какому фильтру
+SAMPLE_MAX          = max(0, int(os.getenv("SAMPLE_MAX", "0")))
+SAMPLE_LANG         = os.getenv("SAMPLE_LANG", "").strip().lower()
+SAMPLE_DOMAIN       = os.getenv("SAMPLE_DOMAIN", "").strip().lower()
+# Сравнение: первые N элементов указанного домена отправляются по одному, ответ сервера (принят / дубль / отклонён)
+# записывается в SPOOL_DIR/classified.log. Узнать это можно только при первой отправке, потом всё станет дублями
+CLASSIFY_MAX        = max(0, int(os.getenv("CLASSIFY_MAX", "0")))
+CLASSIFY_DOMAIN     = os.getenv("CLASSIFY_DOMAIN", "").strip().lower()
+SCHEMA_BISECT_MAX   = max(0, int(os.getenv("SCHEMA_BISECT_MAX", "30")))
+
 ROUTE_FAIL_STATUS = {403, 407, 451, 500, 502, 503, 504}
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 routes = RouteManager(UPLOAD_API_URL)
 UPLOAD_CONCURRENCY_EFFECTIVE = UPLOAD_CONCURRENCY * (UPLOAD_SPLIT_CONC_MULT if UPLOAD_SPLIT == "domain" else 1)
-_upload_sem = asyncio.Semaphore(UPLOAD_CONCURRENCY_EFFECTIVE)
+spool = Spool(SPOOL_DIR, SPOOL_MAX_MB * 1024 * 1024)
 
 _started = time.monotonic()
 _stats = {
@@ -71,10 +96,16 @@ _stats = {
     "uploads_success": 0,
     "uploads_failed": 0,
     "items_accepted": 0,
+    "items_dup_recent": 0,
+    "items_spooled": 0,
+    "items_replayed": 0,
+    "items_expired": 0,
+    "items_rejected_schema": 0,
+    "items_lost": 0,
 }
 _totals = {"accepted": 0, "rejected": 0, "duplicates": 0}
 _events: deque = deque()
-_active_tasks: list = []
+_recent: dict = {}          # hash((domain, external_id)) -> None, порядок вставки = возраст
 _vdrop: Counter = Counter()
 _vwarn: Counter = Counter()
 _win_n = 0
@@ -89,6 +120,7 @@ RATE_WINDOWS = (("10m", 600), ("30m", 1800), ("60m", 3600))
 _dom_buckets: deque = deque()
 _dom_totals = {"s": Counter(), "x": Counter()}
 _DOM_MAX = 1000
+_dom_out: dict = {}            # домен -> [отправлено, принято, отклонено, дубликаты] по ответам сервера
 
 # Сквозная трассировка задержки (выключена по умолчанию): TRACE_SAMPLE=N — пишем в лог "TRACE <этап> <external_id> <epoch>"
 # для 1 из N элементов. Элемент выбирается по crc32(external_id), поэтому во всех сервисах трассируются одни и те же.
@@ -105,7 +137,7 @@ def _trace_items(stage: str, items) -> None:
     if TRACE_SAMPLE:
         for it in items:
             try:
-                _trace(stage, it["item"].get("external_id"))
+                _trace(stage, it.eid if isinstance(it, Item) else it["item"].get("external_id"))
             except Exception:
                 pass
 
@@ -329,14 +361,22 @@ def _dom_record(items: list, kind: str):
         while _dom_buckets and _dom_buckets[0][0] <= minute - 60:
             _dom_buckets.popleft()
     for it in items:
-        try:
-            domain = str(it["item"]["domain"]).strip().lower()[:100] or "unknown"
-        except Exception:
-            domain = "unknown"
+        domain = it.domain[:100]
         if domain not in _dom_totals[kind] and len(_dom_totals[kind]) >= _DOM_MAX:
             domain = "other"
         _dom_buckets[-1][1][kind][domain] += 1
         _dom_totals[kind][domain] += 1
+
+
+def _dom_outcome(items: list, accepted: int, rejected: int, dups: int):
+    """При UPLOAD_SPLIT=domain в загрузке один домен, и счётчики сервера точно относятся к нему."""
+    domains = {i.domain for i in items}
+    d = next(iter(domains)) if len(domains) == 1 else "mixed"
+    if d not in _dom_out and len(_dom_out) >= _DOM_MAX:
+        d = "other"
+    row = _dom_out.setdefault(d, [0, 0, 0, 0])
+    for k, v in enumerate((len(items), accepted, rejected, dups)):
+        row[k] += v
 
 
 def _dom_snapshot() -> dict:
@@ -401,7 +441,110 @@ def _validation_snapshot() -> dict:
 
 # ───────────────────────── выгрузка ─────────────────────────
 
-_SPLIT = object()   # сервер вернул 413: батч надо разделить
+_SPLIT = object()    # 413: батч надо разделить
+_SCHEMA = object()   # 400 schema: в батче есть плохой элемент
+_RETRY = object()    # временный сбой: данные целы, отправить позже
+# None — окончательный отказ, повтор не поможет
+
+
+class Item(NamedTuple):
+    data: bytes        # элемент сериализуется один раз; загрузка потом только склеивает байты
+    domain: str
+    key: int           # 0 — не участвует в дедупе
+    created: float     # epoch; 0 — неизвестно
+    eid: str
+
+
+def make_item(it) -> Item:
+    data = orjson.dumps(it, default=str)
+    domain, eid, created = "unknown", "", 0.0
+    try:
+        item = it["item"]
+        d = item.get("domain")
+        if isinstance(d, str) and d.strip():
+            domain = d.strip().lower()
+        e = item.get("external_id")
+        if isinstance(e, str):
+            eid = e
+        created = datetime.fromisoformat(item["created_at"]).timestamp()
+    except Exception:
+        pass            # сюда попадают только элементы, пропущенные без валидации
+    return Item(data, domain, hash((domain, eid)) if eid else 0, created, eid)
+
+
+class SendQueue:
+    """Очередь по доменам. Свободный воркер забирает всё накопленное по домену (до лимита): пока воркеры свободны,
+    элементы уходят сразу, без таймеров; под нагрузкой загрузки сами становятся крупнее."""
+
+    def __init__(self):
+        self.groups: dict = {}
+        self.size = 0
+        self.wake = asyncio.Event()
+
+    def put(self, items: list):
+        for it in items:
+            key = it.domain if UPLOAD_SPLIT == "domain" else ""
+            q = self.groups.get(key)
+            if q is None:
+                q = self.groups[key] = deque()
+            q.append(it)
+        self.size += len(items)
+        if self.size:
+            self.wake.set()
+
+    def take(self) -> list:
+        if not self.size:
+            return []
+        key = next(iter(self.groups))
+        q = self.groups.pop(key)
+        chunk, nbytes = [], 0
+        while q and len(chunk) < UPLOAD_MAX_ITEMS:
+            nbytes += len(q[0].data) + 1
+            if chunk and nbytes > UPLOAD_MAX_BYTES:
+                break
+            chunk.append(q.popleft())
+        if q:
+            self.groups[key] = q            # остаток — в конец, чтобы большой домен не задерживал остальные
+        self.size -= len(chunk)
+        return chunk
+
+
+_queue = SendQueue()
+_inflight: dict = {}
+_bg_tasks: list = []
+_probe_left = REJECT_PROBE_MAX
+_sample_left = SAMPLE_MAX
+_classify_left = CLASSIFY_MAX if CLASSIFY_DOMAIN else 0
+_probe_tasks: set = set()
+_probe_sem = asyncio.Semaphore(1)
+
+
+def _remember(key: int) -> bool:
+    """False — такой элемент уже был."""
+    if not key or not RECENT_DEDUP_MAX:
+        return True
+    if key in _recent:
+        return False
+    _recent[key] = None
+    if len(_recent) > RECENT_DEDUP_MAX:
+        del _recent[next(iter(_recent))]
+    return True
+
+
+async def _to_spool(items: list) -> bool:
+    ok = await asyncio.to_thread(spool.save, [i.data for i in items], time.time_ns())
+    if ok:
+        _stats["items_spooled"] += len(items)
+    return ok
+
+
+def _lose(items: list):
+    """Окончательно потерянные элементы: учитываем и разрешаем прислать их заново."""
+    _stats["items_lost"] += len(items)
+    for i in items:
+        _recent.pop(i.key, None)
+    _dom_record(items, "x")
+    _trace_items("t_fail", items)
 
 
 def _backoff(attempt: int) -> float:
@@ -416,15 +559,18 @@ def _dump_debug(file_id, items: list):
     _dbg_written += 1
     try:
         with open(f"/tmp/rejected_batch_{file_id}.json", "wb") as f:
-            f.write(orjson.dumps({"items": items[:3], "kind": "SPOTTING"}, default=str, option=orjson.OPT_INDENT_2))
+            sample = [orjson.loads(i.data) for i in items[:3]]
+            f.write(orjson.dumps({"items": sample, "kind": "SPOTTING"}, option=orjson.OPT_INDENT_2))
     except Exception as de:
         log.warning(f"Не удалось сохранить debug файл: {de}")
 
 
 async def upload_to_api(items: list, main_address: str):
-    """dict ответа API | _SPLIT | None. Повторы по гайду: только 5xx / 429 / сетевые ошибки."""
+    """dict ответа API | _SPLIT | _SCHEMA | _RETRY | None. Повторы по гайду: только 5xx / 429 / сетевые ошибки."""
     global _stop_reason
-    body = orjson.dumps({"items": items, "kind": "SPOTTING"}, default=str)
+    body = b'{"items":[' + b",".join(i.data for i in items) + b'],"kind":"SPOTTING"}'
+    # с одним маршрутом быстрый повтор бесполезен (VPN переключается секундами) — ждём по экспоненте
+    alone = len(getattr(routes, "routes", ())) <= 1
 
     delay = 0.0
     for attempt in range(1, MAX_RETRIES + 1):
@@ -442,7 +588,6 @@ async def upload_to_api(items: list, main_address: str):
             continue
 
         status, text, retry_after = 0, "", None
-        await _upload_sem.acquire()
         t0 = time.monotonic()
         try:
             payload, ctype = multipart_file(f"batch_{int(time.time())}.json", body)
@@ -475,15 +620,13 @@ async def upload_to_api(items: list, main_address: str):
         except asyncio.TimeoutError:
             log.error(f"⏱️ Таймаут via {route.name} (попытка {attempt}/{MAX_RETRIES})")
             routes.report_failure(route)
-            delay = random.uniform(0.1, 0.4)        # маршрут помечен плохим, следующая попытка пойдёт по другому
+            delay = _backoff(attempt) if alone else random.uniform(0.1, 0.4)
             continue
         except Exception as e:
             log.error(f"❌ Ошибка загрузки via {route.name} (попытка {attempt}/{MAX_RETRIES}): {type(e).__name__}: {e}")
             routes.report_failure(route)
-            delay = random.uniform(0.1, 0.4)
+            delay = _backoff(attempt) if alone else random.uniform(0.1, 0.4)
             continue
-        finally:
-            _upload_sem.release()
 
         log.error(f"❌ HTTP {status} via {route.name}: {text[:300]}")
         low = text.lower()
@@ -499,6 +642,7 @@ async def upload_to_api(items: list, main_address: str):
         if status in (400, 422):
             if "schema" in low:
                 _dump_debug(f"schema_{int(time.time())}", items)
+                return _SCHEMA
             return None                              # повтор бессмысленен
         if status == 413:
             return _SPLIT if len(items) > 1 else None
@@ -519,58 +663,231 @@ async def upload_to_api(items: list, main_address: str):
         return None                                  # прочие 4xx: повтор не поможет
 
     log.error(f"❌ Все {MAX_RETRIES} попытки загрузки исчерпаны")
-    return None
+    return _RETRY
 
 
-async def _send_chunk(items: list, depth: int = 0):
+async def _send_chunk(items: list, budget: Optional[list] = None, replay: bool = False, outcome: Optional[list] = None) -> bool:
+    """True — с чанком закончено (отправлен или отброшен окончательно); False — надо повторить позже."""
+    budget = [SCHEMA_BISECT_MAX] if budget is None else budget
     result = await upload_to_api(items, MAIN_ADDRESS)
-    if result is _SPLIT and depth < 6:
+    split = result is _SPLIT
+    if result is _SCHEMA and len(items) > 1 and budget[0] >= 2:
+        budget[0] -= 2
+        split = True
+    if split:
         half = len(items) // 2
-        log.warning(f"✂️ 413: делю батч {len(items)} -> {half}+{len(items) - half}")
-        await asyncio.gather(_send_chunk(items[:half], depth + 1), _send_chunk(items[half:], depth + 1))
-        return
+        log.warning(f"✂️ делю батч {len(items)} -> {half}+{len(items) - half}")
+        done = await asyncio.gather(_send_chunk(items[:half], budget, replay), _send_chunk(items[half:], budget, replay))
+        return all(done)
     if isinstance(result, dict):
         accepted = result.get("filtered_items", 0)
         _stats["uploads_success"] += 1
         _stats["items_accepted"] += accepted
+        if replay:
+            _stats["items_replayed"] += len(items)
         _record(accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
+        _dom_outcome(items, accepted, result.get("rejected_items", 0), result.get("duplicate_items", 0))
+        if outcome is not None:
+            outcome.append(result)
+        global _probe_left
+        if result.get("rejected_items", 0) and _probe_left > 0 and not replay:
+            _probe_left -= 1
+            t = asyncio.create_task(_probe(items))
+            _probe_tasks.add(t)
+            t.add_done_callback(_probe_tasks.discard)
         _dom_record(items, "s")
         _trace_items("t_done", items)
-    else:
-        _stats["uploads_failed"] += 1
-        _dom_record(items, "x")
-        _trace_items("t_fail", items)
+        return True
+    _stats["uploads_failed"] += 1
+    if result is _RETRY:
+        if replay:
+            return False                    # файл остаётся в спуле
+        if await _to_spool(items):
+            return True
+    if result is _SCHEMA:
+        _stats["items_rejected_schema"] += len(items)
+    _lose(items)
+    return True
 
 
-def _domain_of(it) -> str:
-    try:
-        d = it["item"]["domain"]
-        return d.strip().lower() if isinstance(d, str) and d.strip() else "unknown"
-    except Exception:
-        return "unknown"
+async def _find_rejected(items: list) -> list:
+    """Делением пополам ищет элементы, которые сервер считает отклонёнными (его ответ — только счётчик)."""
+    res = await upload_to_api(items, MAIN_ADDRESS)
+    if not isinstance(res, dict) or not res.get("rejected_items", 0):
+        return []
+    if len(items) == 1:
+        return items
+    half = len(items) // 2
+    return await _find_rejected(items[:half]) + await _find_rejected(items[half:])
 
 
-def make_chunks(valid: list) -> list:
-    """Проверенный батч -> список загрузок. domain: по одной группе на домен (порядок внутри группы сохраняется),
-    none: один батч на всё. Любая группа длиннее UPLOAD_MAX_ITEMS режется на части."""
-    if UPLOAD_SPLIT == "domain":
-        groups: dict = {}
-        for it in valid:
-            groups.setdefault(_domain_of(it), []).append(it)
-        parts = list(groups.values())
-    else:
-        parts = [valid]
-    chunks: list = []
-    for g in parts:
-        if len(g) <= UPLOAD_MAX_ITEMS:
-            chunks.append(g)
-        else:
-            chunks.extend(g[i:i + UPLOAD_MAX_ITEMS] for i in range(0, len(g), UPLOAD_MAX_ITEMS))
-    return chunks
+def _sample_row(it: dict) -> bytes:
+    d = dict(it)
+    if isinstance(d.get("analysis"), dict):
+        d["analysis"] = {k: v for k, v in d["analysis"].items() if k != "embedding"}
+    return orjson.dumps(d, default=str)
+
+
+def _sample(valid: list):
+    global _sample_left
+    rows = []
+    for it in valid:
+        if len(rows) >= _sample_left:
+            break
+        try:
+            item = it["item"]
+            if SAMPLE_LANG and str(item.get("language", "")).lower() != SAMPLE_LANG:
+                continue
+            if SAMPLE_DOMAIN and str(item.get("domain", "")).lower() != SAMPLE_DOMAIN:
+                continue
+            rows.append(_sample_row(it))
+        except Exception:
+            continue
+    if rows and spool.enabled:
+        try:
+            with open(os.path.join(SPOOL_DIR, "sample.log"), "ab") as f:
+                f.write(b"\n".join(rows) + b"\n")
+            _sample_left -= len(rows)
+        except OSError as e:
+            log.error(f"не удалось записать sample.log: {e}")
+
+
+def _probe_row(i: Item) -> bytes:
+    d = orjson.loads(i.data)
+    if isinstance(d.get("analysis"), dict):
+        d["analysis"].pop("embedding", None)         # длинный, для разбора не нужен
+    return orjson.dumps(d, default=str)
+
+
+async def _probe(items: list):
+    async with _probe_sem:
+        try:
+            bad = await _find_rejected(items)
+            rows = []
+            for i in bad:
+                rows.append(_probe_row(i))
+                log.warning(f"🔎 сервер отклоняет: {i.domain} {i.eid} {str(orjson.loads(i.data).get('item', {}).get('url'))[:120]}")
+            if rows and spool.enabled:
+                with open(os.path.join(SPOOL_DIR, "rejected_probe.log"), "ab") as f:
+                    f.write(b"\n".join(rows) + b"\n")
+            log.info(f"🔎 проба: из {len(items)} отклонено {len(bad)}")
+        except Exception:
+            log.exception("ошибка пробы отклонённых")
+
+
+def _status(res) -> str:
+    if not isinstance(res, dict):
+        return "not_sent"
+    if res.get("rejected_items", 0):
+        return "rejected"
+    if res.get("duplicate_items", 0):
+        return "duplicate"
+    return "accepted" if res.get("filtered_items", 0) else "unknown"
+
+
+async def _classify_send(chunk: list):
+    global _classify_left
+    n = min(len(chunk), _classify_left)
+    head, tail = chunk[:n], chunk[n:]
+    _classify_left -= n
+    sem = asyncio.Semaphore(4)
+    rows = []
+
+    async def one(it: Item):
+        async with sem:
+            out: list = []
+            await _send_chunk([it], outcome=out)
+            row = orjson.loads(_probe_row(it))
+            rows.append(orjson.dumps({"status": _status(out[0] if out else None), **row}, default=str))
+
+    await asyncio.gather(*(one(it) for it in head))
+    if rows and spool.enabled:
+        try:
+            with open(os.path.join(SPOOL_DIR, "classified.log"), "ab") as f:
+                f.write(b"\n".join(rows) + b"\n")
+        except OSError as e:
+            log.error(f"не удалось записать classified.log: {e}")
+    log.info(f"🔬 классификация: {n} элементов по одному, осталось {_classify_left}")
+    if tail:
+        await _send_chunk(tail)
+
+
+async def _worker():
+    while True:
+        while not _queue.size:
+            _queue.wake.clear()
+            await _queue.wake.wait()
+        chunk = _queue.take()
+        token = object()
+        _inflight[token] = chunk        # при отмене чанк остаётся здесь и уходит в спул
+        try:
+            if _classify_left and chunk[0].domain == CLASSIFY_DOMAIN:
+                await _classify_send(chunk)
+            else:
+                await _send_chunk(chunk)
+        except Exception:
+            log.exception("ошибка отправки чанка")
+            if not await _to_spool(chunk):
+                _lose(chunk)
+        del _inflight[token]
+
+
+async def _replayer():
+    """Досылает спул по одному файлу, старые первыми; файл удаляется только после успеха."""
+    delay = 1.0
+    while True:
+        await asyncio.sleep(delay)
+        delay = max(delay, SPOOL_RETRY_S)
+        files = spool.files()
+        if _stop_reason or not files:
+            delay = SPOOL_RETRY_S
+            continue
+        try:
+            items, now = [], time.time()
+            for line in spool.load(files[0]):
+                try:
+                    it = make_item(orjson.loads(line))
+                except orjson.JSONDecodeError:
+                    continue
+                if VALIDATE and VALIDATE_MAX_AGE and it.created and now - it.created > VALIDATE_MAX_AGE:
+                    _stats["items_expired"] += 1
+                else:
+                    items.append(it)
+            if not items or await _send_chunk(items, replay=True):
+                spool.remove(files[0])
+                delay = 0.1
+            else:
+                delay = min(300.0, delay * 2)
+        except Exception:
+            log.exception("ошибка досылки из спула")
+
+
+def start_workers():
+    _bg_tasks.extend(asyncio.create_task(_worker()) for _ in range(UPLOAD_CONCURRENCY_EFFECTIVE))
+    _bg_tasks.append(asyncio.create_task(_replayer()))
+
+
+async def stop_workers(drain: float):
+    """Даём очереди уйти; что не успело — на диск, чтобы досослать после рестарта."""
+    deadline = time.monotonic() + drain
+    while (_queue.size or _inflight) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    for t in _bg_tasks:
+        t.cancel()
+    await asyncio.gather(*_bg_tasks, return_exceptions=True)
+    _bg_tasks.clear()
+    left = list(_inflight.values())
+    _inflight.clear()
+    while _queue.size:
+        left.append(_queue.take())
+    for chunk in left:
+        if not await _to_spool(chunk):
+            _lose(chunk)
+    if left:
+        log.warning(f"остановка: не отправлено {sum(map(len, left))} элементов (спул {'включён' if spool.enabled else 'выключен'})")
 
 
 async def handle_commit(request: web.Request) -> web.Response:
-    global _active_tasks
     try:
         items = orjson.loads(await request.read())
     except Exception as e:
@@ -588,15 +905,39 @@ async def handle_commit(request: web.Request) -> web.Response:
     if dropped:
         _stats["items_dropped_validation"] += dropped
         log.warning(f"🧹 валидация: отброшено {dropped} из {n}")
-    chunks = make_chunks(valid) if valid else []
-    log.info(f"📥 Батч получен: {n} элементов" + (f" (к отправке {len(valid)})" if dropped else "")
-             + (f" → {len(chunks)} загр." if len(chunks) > 1 else ""))
-
-    if chunks:
-        _active_tasks = [t for t in _active_tasks if not t.done()]
-        for c in chunks:                      # все загрузки батча стартуют сразу, ничего не ждём
-            _active_tasks.append(asyncio.create_task(_send_chunk(c)))
+    if _sample_left:
+        _sample(valid)
+    ready = []
+    for it in valid:
+        item = make_item(it)
+        if _remember(item.key):
+            ready.append(item)
+        else:
+            _stats["items_dup_recent"] += 1
+    log.info(f"📥 Батч получен: {n} элементов" + (f" (к отправке {len(ready)})" if len(ready) != n else ""))
+    if _stop_reason:
+        _lose(ready)
+    else:
+        _queue.put(ready)
+        while _queue.size > QUEUE_MAX_ITEMS:
+            chunk = _queue.take()
+            if not await _to_spool(chunk):
+                _lose(chunk)
     return web.Response(text="received", status=200)
+
+
+def _queue_snapshot() -> dict:
+    files = spool.files()
+    return {
+        "queued_items": _queue.size,
+        "inflight_uploads": len(_inflight),
+        "spool_enabled": spool.enabled,
+        "spool_files": len(files),
+        "spool_evicted_files": spool.evicted,
+        "reject_probes_left": _probe_left,
+        "sample_left": _sample_left,
+        "classify_left": _classify_left,
+    }
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -608,7 +949,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "route": routes.active_name(),
         "stats": _stats,
         "validation": _validation_snapshot(),
-        "active_tasks": len(_active_tasks),
+        "active_tasks": len(_inflight),
+        "queue": _queue_snapshot(),
         "split": UPLOAD_SPLIT,
         "upload_concurrency": UPLOAD_CONCURRENCY_EFFECTIVE,
     })
@@ -622,10 +964,15 @@ async def handle_stats(request: web.Request) -> web.Response:
         "totals": _totals,
         "rate": _rates(),
         "domains": _dom_snapshot(),
+        "domain_outcomes": {d: {"sent": r[0], "accepted": r[1], "rejected": r[2], "duplicates": r[3],
+                               "rejected_pct": round(100 * r[2] / r[0], 1) if r[0] else 0,
+                               "duplicates_pct": round(100 * r[3] / r[0], 1) if r[0] else 0}
+                            for d, r in _dom_out.items()},
         "route": routes.active_name(),
         "stats": _stats,
         "validation": _validation_snapshot(),
-        "active_tasks": len(_active_tasks),
+        "active_tasks": len(_inflight),
+        "queue": _queue_snapshot(),
     })
 
 
@@ -646,6 +993,8 @@ async def on_startup(app: web.Application):
         log.error(f"❌ {_stop_reason} — выгрузка отключена, иначе API вернёт 400 на каждый батч")
     else:
         log.info(f"✅ Transactioneer запущен | address={MAIN_ADDRESS[:10]}...")
+    start_workers()
+    log.info(f"   Спул: {SPOOL_DIR if spool.enabled else 'выключен'} (файлов: {len(spool.files())})")
     log.info(f"   Upload API: {UPLOAD_API_URL}")
     log.info(f"   Порт: {TRANSACTIONEER_PORT} | max items/загрузка: {UPLOAD_MAX_ITEMS} | "
              f"validate={VALIDATE} max_age={VALIDATE_MAX_AGE}s | split={UPLOAD_SPLIT} "
@@ -653,6 +1002,7 @@ async def on_startup(app: web.Application):
 
 
 async def on_cleanup(app: web.Application):
+    await stop_workers(DRAIN_SECONDS)
     task = app.get("route_task")
     if task:
         task.cancel()

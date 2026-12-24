@@ -57,6 +57,30 @@ def make_pool(n, seed=7, texts_file=None):
     return pool
 
 
+class Corpus:
+    """Реальные тексты (tools/bench_corpus.py): английские и остальные отдельно, чтобы задавать долю неанглийских."""
+
+    def __init__(self, path):
+        self.en, self.other = [], []
+        for line in open(path, encoding="utf-8"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("text"):
+                (self.en if d.get("lang") == "en" else self.other).append((d["text"], d.get("domain") or "reddit.com"))
+
+    def check(self, non_en_pct):
+        if non_en_pct > 0 and not self.other:
+            raise SystemExit("в корпусе нет неанглийских текстов, а --non-en-pct > 0")
+        if non_en_pct < 100 and not self.en:
+            raise SystemExit("в корпусе нет английских текстов, а --non-en-pct < 100")
+
+    def pick(self, rnd, non_en_pct):
+        pool = self.other if rnd.random() * 100 < non_en_pct else self.en
+        return pool[rnd.randrange(len(pool))]
+
+
 class Sink(threading.Thread):
     def __init__(self, port):
         super().__init__(daemon=True)
@@ -86,8 +110,9 @@ class Sink(threading.Thread):
 
 
 class Poller(threading.Thread):
-    def __init__(self, bpipes, collector_url, upipe_url):
+    def __init__(self, bpipes, collector_url, upipe_url, translator_url=None):
         super().__init__(daemon=True)
+        self.translator_url = translator_url
         self.bpipes = bpipes
         self.collector_url = collector_url
         self.upipe_url = upipe_url
@@ -104,6 +129,10 @@ class Poller(threading.Thread):
         d = ba.http_json(self.upipe_url + "/health")
         if d:
             s["upipe"] = ba.flatten(d)
+        if self.translator_url:
+            d = ba.http_json(self.translator_url + "/stats")
+            if d:
+                s["translator"] = ba.flatten({k: d[k] for k in ("queue", "bucket_items", "backlog", "gpu_busy_s", "avg_batch") if k in d})
         for n, p in self.bpipes:
             d = ba.dexec_json(n, p, "health")
             if d:
@@ -139,8 +168,9 @@ def pct(v, p):
 
 
 class Generator:
-    def __init__(self, pool, host, port, threads, batch, tag):
+    def __init__(self, pool, host, port, threads, batch, tag, corpus=None, non_en_pct=0.0):
         self.pool, self.host, self.port, self.batch, self.tag = pool, host, port, batch, tag
+        self.corpus, self.non_en_pct, self.base_frac = corpus, non_en_pct, 1.0
         self.q = queue.Queue()
         self.counter = 0
         self.sent = {}
@@ -187,10 +217,13 @@ class Generator:
         for _ in range(self.batch):
             i = self.counter
             self.counter += 1
-            dom = DOMAINS[i % len(DOMAINS)]
-            base = self.pool[self.rnd.randrange(len(self.pool))]
+            if self.corpus:
+                content, dom = self.corpus.pick(self.rnd, self.non_en_pct)
+            else:
+                dom = DOMAINS[i % len(DOMAINS)]
+                content = f"{self.pool[self.rnd.randrange(len(self.pool))]} (ref {self.tag}{i})"
             items.append({
-                "content": f"{base} (ref {self.tag}{i})",
+                "content": content,
                 "created_at": now,
                 "domain": dom,
                 "url": f"https://{dom}/bench/{self.tag}/{i}",
@@ -299,8 +332,14 @@ def run_step(rate, seconds, gen, sink, poller, args, limits, label, record=True)
             cont[n] = max(cont.get(n, 0), c)
     res["container_cpu_max"] = cont
 
+    exp = gen.base_frac
+    res["expected_frac"] = exp
+    a, b = s0.get("translator", {}).get("gpu_busy_s"), s1.get("translator", {}).get("gpu_busy_s")
+    dt = s1.get("t", 0) - s0.get("t", 0)
+    res["tr_backlog_max"] = maxkey("translator", "backlog")
+    res["tr_busy_pct"] = 100 * (b - a) / dt if a is not None and b is not None and dt > 0 else None
     res["sustained"] = bool(
-        res["arrived_frac"] >= 0.98 and win_rate >= 0.93 * rate and (res["p95_s"] or 1e9) <= args.max_p95
+        res["arrived_frac"] >= 0.98 * exp and win_rate >= 0.93 * rate * exp and (res["p95_s"] or 1e9) <= args.max_p95
         and not (res["upipe_dropped"] or 0) and not (res["collector_dropped"] or 0) and not http_err
     )
     res["bottleneck"] = diagnose(res, limits)
@@ -315,6 +354,9 @@ def run_step(rate, seconds, gen, sink, poller, args, limits, label, record=True)
                                       for n, v in bq.items()))
         out(f"      GPU util {gu if gu is None else round(gu)}%, VRAM max {res['gpu_vram_max']}, CPU хоста {res['cpu_host_avg'] if res['cpu_host_avg'] is None else round(res['cpu_host_avg'])}%; "
             f"контейнеры CPU max: " + ", ".join(f"{n} {c:.0f}%" for n, c in sorted(cont.items()) if c > 20))
+        if res["tr_backlog_max"] is not None:
+            tb = res["tr_busy_pct"]
+            out(f"      переводчик: backlog max {res['tr_backlog_max']:.0f}, GPU занят {tb if tb is None else round(tb)}%")
         if not res["sustained"]:
             out(f"      вероятное узкое место: {res['bottleneck']}")
         if res["bad_items"]:
@@ -330,6 +372,9 @@ def diagnose(r, limits):
     bp_drop = sum((v["dropped"] or 0) for v in r["bpipe"].values())
     gpu = r["gpu_util_avg"]
     reasons = []
+    tb = r.get("tr_backlog_max")
+    if tb is not None and (tb >= 0.5 * limits.get("translator", 800) or (r.get("tr_busy_pct") or 0) >= 90):
+        reasons.append(f"переводчик: backlog {tb:.0f}, GPU занят {round(r.get('tr_busy_pct') or 0)}%")
     if r["http_err"]:
         reasons.append("collector не принимает (HTTP-ошибки)")
     if cc > 90 and (r["upipe_queue_max"] or 0) < 0.3 * up_lim and bp_q < 0.3 * bp_lim:
@@ -352,6 +397,8 @@ def diagnose(r, limits):
 
 
 def parse_cfg(c):
+    if c.strip() == "current":
+        return {"name": "current", "current": True}
     m = re.fullmatch(r"r(\d)w(\d+)(?:b(\d+))?(?:h(\d+))?", c.strip())
     if not m:
         raise SystemExit(f"неверный формат конфига '{c}', пример: r3w4b32h16")
@@ -381,7 +428,10 @@ def wait_healthy(names, timeout=1200):
     return not pending
 
 
-def apply_config(cfg, base_env):
+def apply_config(cfg, base_env, translate=False):
+    if cfg.get("current"):
+        cfg = dict(cfg, replicas=int(base_env.get("BPIPE_REPLICAS") or 1), workers=int(base_env.get("UPIPE_WORKERS") or 4),
+                   batch=None, hf=None)
     r = cfg["replicas"]
     bnames = ["bpipe", "bpipe_2", "bpipe_3"][:r]
     ports = [7995, 7996, 7997][:r]
@@ -389,8 +439,9 @@ def apply_config(cfg, base_env):
     env = {
         "BPIPE_URLS": urls, "COMPOSE_PROFILES": ",".join(["bpipe2"] * (r >= 2) + ["bpipe3"] * (r >= 3)),
         "UPIPE_WORKERS": str(cfg["workers"]), "URL_DEDUP_MODE": "off", "FOREIGN_FORWARD_URL": "",
-        "GPU_TRANSLATOR_URL": "", "TRANSLATE": "false",
     }
+    if not translate:
+        env.update({"GPU_TRANSLATOR_URL": "", "TRANSLATE": "false"})
     if cfg["batch"]:
         env["FIXED_BATCH_SIZE"] = str(cfg["batch"])
     if cfg["hf"]:
@@ -403,6 +454,13 @@ def apply_config(cfg, base_env):
     if not wait_healthy(bnames):
         out("  bpipe не стал healthy за 20 минут")
         return None
+    if translate:
+        if "translator_gpu" not in ba.running_containers():
+            out("  поднимаю translator_gpu...")
+            compose(["up", "-d", "--no-deps", "translator_gpu"], env)
+        if not wait_healthy(["translator_gpu"], 900):
+            out("  translator_gpu не стал healthy")
+            return None
     if compose(["up", "-d", "--force-recreate", "--no-deps", "upipe"], env) != 0 or not wait_healthy(["upipe"], 300):
         return None
     if compose(["up", "-d", "--force-recreate", "--no-deps", "collector"], env) != 0 or not wait_healthy(["collector"], 300):
@@ -461,7 +519,7 @@ def summarize(results):
     if best:
         near = [n for n, steps in results.items()
                 if any(s["sustained"] and s["offered"] >= 0.95 * best[1] for s in steps)]
-        out(f"\nЛучший устойчивый уровень: {best[1]} items/s. Конфигурации в пределах 5%: {', '.join(near)}")
+        out(f"\nЛучший устойчивый уровень: {best[1]} входящих комментариев/с. Конфигурации в пределах 5%: {', '.join(near)}")
         out("Рекомендация: выбрать из них самую лёгкую (меньше реплик/воркеров).")
     else:
         out("\nНи одна конфигурация не выдержала самый низкий шаг, см. подробности выше.")
@@ -472,13 +530,18 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--configs", default="r1w4,r2w4,r3w4,r3w8,r3w4b64",
                     help="формат r<реплик bpipe>w<воркеров upipe>[b<FIXED_BATCH_SIZE>][h<TAG_HF_BATCH_SIZE>]")
-    ap.add_argument("--rates", default="100,200,300,400,600,800", help="ступени нагрузки, items/s")
+    ap.add_argument("--rates", default="100,200,300,400,500,600,800,1000", help="ступени нагрузки, items/s")
     ap.add_argument("--step-seconds", type=int, default=40)
     ap.add_argument("--drain", type=float, default=40.0)
     ap.add_argument("--max-p95", type=float, default=20.0, help="допустимый p95 задержки collector->sink, с")
     ap.add_argument("--batch", type=int, default=20, help="размер пачки в /store_items")
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--texts")
+    ap.add_argument("--texts", help="файл с английскими строками (синтетика без корпуса)")
+    ap.add_argument("--corpus", help="корпус реальных текстов (tools/bench_corpus.py)")
+    ap.add_argument("--non-en-pct", type=float, default=0.0, help="доля неанглийских комментариев, %% (нужен --corpus)")
+    ap.add_argument("--translate", action="store_true", help="не отключать перевод (включается сам при --non-en-pct > 0)")
+    ap.add_argument("--current", action="store_true", help="проверить только текущую конфигурацию из .env, без перебора")
+    ap.add_argument("--dry-run", action="store_true", help="только показать корпус и пример данных, Docker не трогать")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--external-stack", action="store_true", help="не трогать docker: гонять нагрузку на уже поднятый collector:9000 и sink:18002")
     args = ap.parse_args()
@@ -486,12 +549,28 @@ def main():
         args.configs = "r1w4,r3w4"
         args.rates = "100,200,400,600"
         args.step_seconds = 25
+    if args.current:
+        args.configs = "current"
+    if not 0 <= args.non_en_pct <= 100:
+        raise SystemExit("--non-en-pct должен быть от 0 до 100")
+    corpus = None
+    if args.corpus:
+        corpus = Corpus(args.corpus)
+        corpus.check(args.non_en_pct)
+    elif args.non_en_pct > 0:
+        raise SystemExit("для --non-en-pct нужен корпус реальных текстов: python3 tools/bench_corpus.py spool/sample.log -o bench_corpus.jsonl, "
+                         "затем --corpus bench_corpus.jsonl")
+    translate = args.translate or args.non_en_pct > 0
+    if args.dry_run:
+        dry_run(args, corpus)
+        return
     cfgs = [parse_cfg(c) for c in args.configs.split(",")]
     rates = [int(x) for x in args.rates.split(",")]
     envs = ba.read_env()
     limits = {
         "upipe_queue": int(envs.get("UPIPE_QUEUE_LIMIT") or 200),
         "bpipe_queue": int(envs.get("BPIPE_QUEUE_DEFAULT_MAX") or 200) + int(envs.get("BPIPE_QUEUE_TRANSLATED_MAX") or 100),
+        "translator": int(envs.get("GPU_QUEUE_SIZE") or 200) + int(envs.get("GPU_BUCKET_CAP") or 600),
     }
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     outdir = os.path.join(ROOT, "bench_out", f"load_{ts}")
@@ -499,7 +578,10 @@ def main():
     os.chmod(outdir, 0o777)
 
     ba.capture_env(outdir)
-    out(f"\n=== НАГРУЗОЧНЫЙ ТЕСТ ПАЙПЛАЙНА (синтетические тексты; реальный transactioneer заменён заглушкой, в Exorde ничего не уходит) ===")
+    src = (f"реальные тексты из {os.path.basename(args.corpus)} ({len(corpus.en)} англ. + {len(corpus.other)} других), "
+           f"неанглийских {args.non_en_pct:g}%") if corpus else "синтетические английские тексты"
+    out(f"\n=== НАГРУЗОЧНЫЙ ТЕСТ ПАЙПЛАЙНА ({src}; перевод {'включён' if translate else 'выключен'}; "
+        f"реальный transactioneer заменён заглушкой, в Exorde ничего не уходит) ===")
     out(f"конфигурации: {[c['name'] for c in cfgs]}; ступени: {rates} items/s по {args.step_seconds} с; лимиты: {limits}")
 
     if not args.external_stack and not args.yes:
@@ -526,17 +608,22 @@ def main():
             if args.external_stack:
                 bpipes = []
             else:
-                bpipes = apply_config(cfg, envs)
+                bpipes = apply_config(cfg, envs, translate)
                 if not bpipes:
                     out("  конфигурация не поднялась, пропускаю")
                     continue
-            poller = Poller(bpipes, "http://127.0.0.1:9000", "http://127.0.0.1:5981")
+            tr_url = f"http://127.0.0.1:{envs.get('GPU_TRANSLATOR_HOST_PORT') or 8004}" if translate else None
+            poller = Poller(bpipes, "http://127.0.0.1:9000", "http://127.0.0.1:5981", tr_url)
             poller.start()
-            gen = Generator(pool, "127.0.0.1", 9000, args.threads, args.batch, uuid_tag())
+            gen = Generator(pool, "127.0.0.1", 9000, args.threads, args.batch, uuid_tag(), corpus, args.non_en_pct)
             steps = []
             try:
                 out("  прогрев...")
-                run_step(30, 15, gen, sink, poller, args, limits, "прогрев", record=False)
+                warm = run_step(30, 15, gen, sink, poller, args, limits, "прогрев", record=False)
+                if corpus or translate:
+                    # часть реальных текстов законно не доходит (короткие, фильтры, политика переводчика): берём это как норму
+                    gen.base_frac = min(1.0, max(0.3, warm["arrived_frac"]))
+                    out(f"  доля доходящих до sink при малой нагрузке: {gen.base_frac * 100:.0f}% (ниже этого порог срыва не считается)")
                 for rate in rates:
                     r = run_step(rate, args.step_seconds, gen, sink, poller, args, limits, f"{cfg['name']}@{rate}")
                     steps.append(r)
@@ -570,6 +657,18 @@ def main():
         rp = os.path.join(outdir, "report.txt")
         open(rp, "w", encoding="utf-8").write("\n".join(ba.report_lines) + "\n")
         out(f"\nГОТОВО. Пришли файл: {rp}")
+
+
+def dry_run(args, corpus):
+    rnd = random.Random(1)
+    if corpus:
+        n = 10000
+        non = sum(1 for _ in range(n) if corpus.pick(rnd, args.non_en_pct) in corpus.other)
+        print(f"корпус: {len(corpus.en)} английских, {len(corpus.other)} других; при --non-en-pct {args.non_en_pct:g} "
+              f"в выборке из {n}: неанглийских {100 * non / n:.1f}%")
+    g = Generator(make_pool(100), "127.0.0.1", 9000, 0, 3, "dry", corpus, args.non_en_pct)
+    for it in g.make_batch():
+        print(json.dumps(it, ensure_ascii=False)[:300])
 
 
 def uuid_tag():

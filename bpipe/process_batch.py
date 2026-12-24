@@ -400,12 +400,9 @@ SOCIAL_DOMAINS = [
 
 
 def get_source_type(item: ProtocolItem) -> SourceType:
-    domain = (item.domain or "").lower()
-    # Точное совпадение "twitter.com" пропускало "www.twitter.com" / "m.reddit.com" —
-    # теперь match по суффиксу домена.
-    if any(domain == d or domain.endswith("." + d) for d in SOCIAL_DOMAINS):
-        return SourceType("social")
-    return SourceType("news")
+    # Гайд: source_type всегда "social". Раньше домены вне списка SOCIAL_DOMAINS (например vk.ru) получали "news".
+    return SourceType("social")
+
 
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode

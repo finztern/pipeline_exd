@@ -35,7 +35,7 @@ def check(it):
         return f"collected_at={col!r}"
     if ca[:19] > col[:19]:
         return f"created_at {ca} позже collected_at {col}"
-    if not inner.get("content"):
+    if not (inner.get("content") or inner.get("raw_content")):
         return "пустой content"
     an = it.get("analysis")
     if not isinstance(an, dict) or "top_keywords" not in an or "classification" not in an:
