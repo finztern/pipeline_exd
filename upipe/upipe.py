@@ -12,6 +12,7 @@ from concurrent.futures.process import BrokenProcessPool
 import aiohttp
 import orjson
 from aiohttp import web
+from gpu_pool import GpuPool
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,6 +39,7 @@ TRANSLATE_TIMEOUT   = float(os.getenv("TRANSLATE_TIMEOUT_SECONDS", "30"))
 FOREIGN_FORWARD_URL = os.getenv("FOREIGN_FORWARD_URL", "").strip()
 GPU_TRANSLATOR_URL  = os.getenv("GPU_TRANSLATOR_URL", "").strip()
 GPU_RETRY_SECONDS   = float(os.getenv("GPU_RETRY_SECONDS", "2"))
+GPU_POLL_SECONDS    = float(os.getenv("TRANSLATE_POLL_SECONDS", "1.0"))
 TRANSLATED_RETRIES  = max(1, int(os.getenv("UPIPE_TRANSLATED_RETRIES", "6")))
 
 PASSTHROUGH_FIELDS = ("username", "summary", "userprofile_url", "links_suffix")
@@ -147,27 +149,23 @@ def _forward_foreign(raw_item: dict):
     task.add_done_callback(_bg_tasks.discard)
 
 
+GPU_POOL = GpuPool(GPU_TRANSLATOR_URL, GPU_RETRY_SECONDS, log=log)
+
+
+async def _poll_gpu_pool():
+    while True:
+        await GPU_POOL.poll_once(_session)
+        await asyncio.sleep(GPU_POLL_SECONDS)
+
+
 async def _forward_gpu(raw_item: dict) -> bool:
-    global _gpu_down_until
-    if not GPU_TRANSLATOR_URL or _session is None or time.monotonic() < _gpu_down_until:
+    if not GPU_POOL.enabled or _session is None:
         return False
     payload = {k: v for k, v in raw_item.items() if k != "foreign_author"}
-    try:
-        async with _session.post(
-            GPU_TRANSLATOR_URL,
-            data=orjson.dumps(payload),
-            headers={"Content-Type": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=3),
-        ) as resp:
-            await resp.read()
-            if resp.status == 202:
-                _stats["gpu_sent"] += 1
-                return True
-            if resp.status == 422:
-                return False
-    except Exception:
-        pass
-    _gpu_down_until = time.monotonic() + GPU_RETRY_SECONDS
+    lang = str(raw_item.get("detected_lang") or "").lower() or None
+    if await GPU_POOL.post(_session, orjson.dumps(payload), lang) == "ok":
+        _stats["gpu_sent"] += 1
+        return True
     return False
 
 
@@ -341,6 +339,7 @@ async def handle_health(request: web.Request) -> web.Response:
         "bpipe_urls": BPIPE_URLS,
         "translate": {"enabled": TRANSLATE, "url": TRANSLATOR_URL if TRANSLATE else None},
         "gpu_translator": GPU_TRANSLATOR_URL or None,
+        "gpu_translators": GPU_POOL.snapshot(),
         "stats":  _stats,
     })
 
@@ -365,6 +364,8 @@ async def on_startup(app: web.Application):
 
     for i in range(WORKERS):
         asyncio.create_task(worker_loop(i))
+    if GPU_POOL.enabled:
+        asyncio.create_task(_poll_gpu_pool())
 
     log.info(f"✅ Upipe запущен на порту {UPIPE_PORT} ({WORKERS} процессов)")
     log.info(f"   Round-robin → {BPIPE_URLS}")

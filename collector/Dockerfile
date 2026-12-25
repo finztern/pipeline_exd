@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system "uvloop>=0.19.0" || echo "uvloop недоступен, используется стандартный asyncio"
 
-COPY lang_detect.py lang_ft.py collector.py .
+COPY lang_detect.py lang_ft.py gpu_pool.py collector.py .
 
 HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
     CMD curl -f http://localhost:9000/health || exit 1

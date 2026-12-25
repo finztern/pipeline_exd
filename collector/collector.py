@@ -16,6 +16,7 @@ from urllib.parse import urljoin
 import aiohttp
 import orjson
 from aiohttp import web
+from gpu_pool import GpuPool, parse_urls
 from langdetect import DetectorFactory, LangDetectException
 from langdetect import detector_factory as _ldf
 
@@ -115,7 +116,7 @@ GPU_ROUTE_REASONS   = {r.strip() for r in os.getenv("GPU_ROUTE_REASONS", "queue_
 GPU_RETRY_SECONDS   = float(os.getenv("GPU_RETRY_SECONDS", "2"))
 GPU_BACKEND         = os.getenv("TRANSLATE_BACKEND", "cpu").strip().lower() == "gpu" and bool(GPU_TRANSLATOR_URL)
 if GPU_BACKEND:
-    TRANSLATOR_URL = GPU_TRANSLATOR_URL
+    TRANSLATOR_URL = (parse_urls(GPU_TRANSLATOR_URL) or [GPU_TRANSLATOR_URL])[0]     # адресов может быть несколько, см. GPU_POOL
 
 URL_DEDUP_MODE      = os.getenv("URL_DEDUP_MODE", "shadow").strip().lower()
 URL_DEDUP_API       = os.getenv("URL_DEDUP_API", "https://url-check.exorde.network").rstrip("/")
@@ -339,22 +340,13 @@ def _forward_foreign(item: dict):
 
 
 def _gpu_route_ok(reason: str | None) -> bool:
-    return bool(GPU_TRANSLATOR_URL) and reason in GPU_ROUTE_REASONS and time.monotonic() >= _gpu_down_until
+    return GPU_POOL.enabled and reason in GPU_ROUTE_REASONS and GPU_POOL.available()
 
 
 async def _send_gpu(item: dict, raw_item: dict):
-    global _gpu_down_until
-    try:
-        async with _session.post(GPU_TRANSLATOR_URL, data=orjson.dumps(item),
-                                  headers={"Content-Type": "application/json"},
-                                  timeout=aiohttp.ClientTimeout(total=3)) as resp:
-            await resp.read()
-            if resp.status == 202:
-                return
-            if resp.status != 422:
-                _gpu_down_until = time.monotonic() + GPU_RETRY_SECONDS
-    except Exception:
-        _gpu_down_until = time.monotonic() + GPU_RETRY_SECONDS
+    lang = _norm_lang(str(item.get("detected_lang") or "")) or None
+    if await GPU_POOL.post(_session, orjson.dumps(item), lang) == "ok":
+        return
     _stats["gpu_failed"] += 1
     _stats["to_gpu"] -= 1
     _forward_foreign(raw_item)
@@ -591,7 +583,51 @@ def _gpu_installed(langs) -> frozenset:
     return frozenset(s)
 
 
+GPU_POOL = GpuPool(GPU_TRANSLATOR_URL, GPU_RETRY_SECONDS, installed_fn=_gpu_installed, log=log)
+
+
+async def _poll_gpu_pool():
+    was_ok = None
+    while True:
+        await GPU_POOL.poll_once(_session)
+        ok = GPU_POOL.any_ok()
+        if ok:
+            _tr_state["qmax"] = GPU_POOL.qmax()
+            _tr_state["fill"] = GPU_POOL.best_fill()        # решение «очередь полна» по лучшему узлу
+            _tr_state["installed"] = GPU_POOL.installed()
+        _tr_state["ok"] = ok
+        if ok != was_ok:
+            if not ok:
+                log.error("❌ ни один GPU-переводчик не доступен — non-en уходит на foreign")
+            was_ok = ok
+        await asyncio.sleep(TRANSLATE_POLL_SEC)
+
+
+async def _poll_gpu_only():
+    while True:
+        await GPU_POOL.poll_once(_session)
+        await asyncio.sleep(TRANSLATE_POLL_SEC)
+
+
+async def _gpu_stats_all():
+    """Сводная статистика всех переводчиков в виде одного (формат прежний, числа суммируются)."""
+    datas = [d for d in await asyncio.gather(*[_get_json(urljoin(n.url, "stats")) for n in GPU_POOL.nodes]) if d]
+    if not datas:
+        return None
+    agg = dict(datas[0])
+    for k in ("queue", "bucket_items", "backlog"):
+        agg[k] = sum(int(d.get(k, 0) or 0) for d in datas)
+    rates = [d.get("rate_per_sec") for d in datas if isinstance(d.get("rate_per_sec"), dict)]
+    if rates:
+        agg["rate_per_sec"] = {w: round(sum(r.get(w, 0.0) for r in rates), 3) for w in rates[0]}
+    agg["languages_count"] = max(int(d.get("languages_count", 0) or 0) for d in datas)
+    return agg
+
+
 async def _poll_translator():
+    if GPU_BACKEND:
+        await _poll_gpu_pool()
+        return
     url = urljoin(TRANSLATOR_URL, "health")
     was_ok = None
     while True:
@@ -677,7 +713,7 @@ async def handle_queue(request: web.Request) -> web.Response:
 
 async def handle_stats(request: web.Request) -> web.Response:
     tr, upipe_data, tx, *bpipe_data = await asyncio.gather(
-        _get_json(urljoin(TRANSLATOR_URL, "stats")) if TRANSLATE else _none(),
+        (_gpu_stats_all() if GPU_BACKEND else _get_json(urljoin(TRANSLATOR_URL, "stats"))) if TRANSLATE else _none(),
         _get_json(urljoin(UPIPE_URL, "health")),
         _get_json(urljoin(TRANSACTIONEER_URL, "stats")),
         *[_get_json(urljoin(u, "queue")) for u in BPIPE_URLS],
@@ -688,7 +724,7 @@ async def handle_stats(request: web.Request) -> web.Response:
         tr = {
             **tr,
             "rate_per_sec": (rps.get("10m", 0.0) if isinstance(rps, dict) else (rps or 0.0)),
-            "queue_max": _tr_state["qmax"],
+            "queue_max": GPU_POOL.qmax_total(),
             "fill": round(_tr_state["fill"], 3),
             "installed": sorted(_tr_state["installed"]),
             "installed_count": len(_tr_state["installed"]),
@@ -718,6 +754,7 @@ async def handle_stats(request: web.Request) -> web.Response:
             "foreign_reasons": dict(_foreign_reasons),
             "gpu_sent_collector": _stats["to_gpu"],
             "gpu_sent_upipe": up_stats.get("gpu_sent", 0),
+            "translators": GPU_POOL.snapshot(),
         },
         "languages": {
             "seen_count": len(_langs_seen),
@@ -1246,6 +1283,7 @@ async def handle_health(request: web.Request) -> web.Response:
         "lang_filter": LANG_FILTER or None,
         "translate": TRANSLATE,
         "gpu_translator": GPU_TRANSLATOR_URL or None,
+        "gpu_translators": GPU_POOL.snapshot(),
         "foreign_forward_url": FOREIGN_FORWARD_URL or None,
     })
 
@@ -1263,6 +1301,8 @@ async def on_startup(app: web.Application):
     _session = aiohttp.ClientSession(connector=connector)
     if TRANSLATE:
         app["poller"] = asyncio.create_task(_poll_translator())
+    if GPU_POOL.enabled and not GPU_BACKEND:
+        app["gpu_poller"] = asyncio.create_task(_poll_gpu_only())      # GPU как запасной путь при перегрузе CPU-переводчика
     if LANG_BACKEND != "fasttext":
         _ld_ready()     # прогрев на старте, чтобы первый запрос не ждал загрузки профилей
     global _url_evt
@@ -1290,8 +1330,9 @@ async def on_startup(app: web.Application):
 
 async def on_shutdown(app: web.Application):
     global _session
-    if "poller" in app:
-        app["poller"].cancel()
+    for k in ("poller", "gpu_poller"):
+        if k in app:
+            app[k].cancel()
     for t in app.get("url_workers", []):
         t.cancel()
     if _session:

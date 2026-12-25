@@ -376,7 +376,7 @@ services:
       GPU_RETRY_RATIO:      "${GPU_RETRY_RATIO:-1.6}"
       GPU_RETRY_PAD:        "${GPU_RETRY_PAD:-8}"
       GPU_TRANSLATOR_PORT:  "8004"
-      UPIPE_URL:            "http://upipe:5981/"
+      UPIPE_URL:            "${TRANSLATOR_UPIPE_URL:-http://upipe:5981/}"
       OPUS_LANGS:           "${OPUS_LANGS:-es,pt,ja,id,hi,de,fr,ko,tr,ar,it,ru,th,vi,tl,zh,nl,pl,sv,uk,bn,ta,te,mr,ur,he,ro,el,cs,hu,da,fi,no,bg,ca,ml,gu,kn,sr,hr}"
       OPUS_FALLBACK:        "${OPUS_FALLBACK:-Helsinki-NLP/opus-mt-mul-en}"
       NLLB_DISABLE:         "${NLLB_DISABLE:-true}"
@@ -399,7 +399,7 @@ services:
       HTTP_PROXY:           "${HF_PROXY:-}"
       HTTPS_PROXY:          "${HF_PROXY:-}"
     ports:
-      - "127.0.0.1:${GPU_TRANSLATOR_HOST_PORT:-8004}:8004"
+      - "${GPU_TRANSLATOR_BIND:-127.0.0.1}:${GPU_TRANSLATOR_HOST_PORT:-8004}:8004"
     volumes:
       - ./models_cache:/root/.cache
       - ./ct2_models:/models
@@ -409,6 +409,76 @@ services:
           devices:
             - driver: nvidia
               device_ids: ["${GPU_TRANSLATE:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8004/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 240
+      start_period: 120s
+
+  translator_gpu_2:
+    build:
+      context: ./translator_gpu
+    container_name: translator_gpu_2
+    profiles: ["translator2"]
+    depends_on:
+      translator_gpu:
+        condition: service_healthy     # модели конвертирует первый экземпляр, второй берёт готовые
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MUL_IDENTICAL_ACTION: "${MUL_IDENTICAL_ACTION:-drop}"
+      GPU_DECODE_RATIO:     "${GPU_DECODE_RATIO:-2.0}"
+      GPU_DECODE_PAD:       "${GPU_DECODE_PAD:-16}"
+      GPU_SEND_CONCURRENCY: "${GPU_SEND_CONCURRENCY:-20}"
+      GPU_IDENT_LOG_MAX:    "${GPU_IDENT_LOG_MAX:-0}"
+      GPU_CAP_ACTION:       "${GPU_CAP_ACTION:-drop}"
+      GPU_IDENTICAL_ACTION: "${GPU_IDENTICAL_ACTION:-drop}"
+      GPU_NO_REPEAT_NGRAM:  "${GPU_NO_REPEAT_NGRAM:-0}"
+      GPU_REPETITION_PENALTY: "${GPU_REPETITION_PENALTY:-1.0}"
+      GPU_CAP_LOG_MAX:      "${GPU_CAP_LOG_MAX:-0}"
+      GPU_STRIP_EMOJI:      "${GPU_STRIP_EMOJI:-1}"
+      GPU_RETRY_CAPPED:     "${GPU_RETRY_CAPPED:-1}"
+      GPU_RETRY_NGRAM:      "${GPU_RETRY_NGRAM:-3}"
+      GPU_RETRY_PENALTY:    "${GPU_RETRY_PENALTY:-1.2}"
+      GPU_RETRY_BEAM:       "${GPU_RETRY_BEAM:-2}"
+      GPU_RETRY_RATIO:      "${GPU_RETRY_RATIO:-1.6}"
+      GPU_RETRY_PAD:        "${GPU_RETRY_PAD:-8}"
+      GPU_TRANSLATOR_PORT:  "8004"
+      UPIPE_URL:            "${TRANSLATOR_UPIPE_URL:-http://upipe:5981/}"
+      OPUS_LANGS:           "${OPUS_LANGS:-es,pt,ja,id,hi,de,fr,ko,tr,ar,it,ru,th,vi,tl,zh,nl,pl,sv,uk,bn,ta,te,mr,ur,he,ro,el,cs,hu,da,fi,no,bg,ca,ml,gu,kn,sr,hr}"
+      OPUS_FALLBACK:        "${OPUS_FALLBACK:-Helsinki-NLP/opus-mt-mul-en}"
+      NLLB_DISABLE:         "${NLLB_DISABLE:-true}"
+      GPU_COMPUTE_TYPE:     "${GPU2_COMPUTE_TYPE:-${GPU_COMPUTE_TYPE:-int8}}"
+      GPU_BATCH_SIZE:       "${GPU2_BATCH_SIZE:-${GPU_BATCH_SIZE:-2}}"
+      GPU_MAX_WAIT_SECONDS: "${GPU_MAX_WAIT_SECONDS:-0.5}"
+      GPU_MIN_BATCH:        "${GPU_MIN_BATCH:-1}"
+      GPU_INFLIGHT:         "${GPU2_INFLIGHT:-${GPU_INFLIGHT:-2}}"
+      GPU_BLOCKING_SYNC:    "${GPU_BLOCKING_SYNC:-1}"
+      GPU_MAX_TOKENS:       "${GPU2_MAX_TOKENS:-${GPU_MAX_TOKENS:-150}}"
+      GPU_BEAM_SIZE:        "${GPU_BEAM_SIZE:-1}"
+      GPU_QUEUE_SIZE:       "${GPU_QUEUE_SIZE:-300}"
+      GPU_BUCKET_CAP:       "${GPU_BUCKET_CAP:-400}"
+      GPU_SAMPLE_PATH:      ""
+      CONVERT_TIMEOUT_SECONDS: "${CONVERT_TIMEOUT_SECONDS:-600}"
+      PYTHONFAULTHANDLER:   "1"
+      HF_HUB_DISABLE_XET:   "1"
+      HF_HUB_DOWNLOAD_TIMEOUT: "60"
+      HF_HUB_ETAG_TIMEOUT:  "30"
+      HTTP_PROXY:           "${HF_PROXY:-}"
+      HTTPS_PROXY:          "${HF_PROXY:-}"
+    ports:
+      - "${GPU_TRANSLATOR2_BIND:-127.0.0.1}:${GPU_TRANSLATOR2_HOST_PORT:-8005}:8004"
+    volumes:
+      - ./models_cache:/root/.cache
+      - ./ct2_models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_TRANSLATE_2:-0}"]
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8004/health"]

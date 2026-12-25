@@ -32,6 +32,15 @@ if [ "$N" -ge 3 ]; then
   profiles="${profiles:+$profiles,}bpipe3"
 fi
 
+# второй GPU-переводчик (например на RTX 3050): TRANSLATOR2=true в .env
+T2=""
+if [ -f .env ]; then
+  T2=$(grep -E '^TRANSLATOR2=' .env | tail -1 | cut -d= -f2- | tr -d '[:space:]')
+fi
+if [ "$T2" = "true" ]; then
+  profiles="${profiles:+$profiles,}translator2"
+fi
+
 export BPIPE_URLS="$urls"
 export COMPOSE_PROFILES="$profiles"
 
