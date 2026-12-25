@@ -385,6 +385,7 @@ services:
       GPU_MAX_WAIT_SECONDS: "${GPU_MAX_WAIT_SECONDS:-0.5}"
       GPU_MIN_BATCH:        "${GPU_MIN_BATCH:-1}"
       GPU_INFLIGHT:         "${GPU_INFLIGHT:-2}"
+      GPU_BLOCKING_SYNC:    "${GPU_BLOCKING_SYNC:-1}"
       GPU_MAX_TOKENS:       "${GPU_MAX_TOKENS:-150}"
       GPU_BEAM_SIZE:        "${GPU_BEAM_SIZE:-1}"
       GPU_QUEUE_SIZE:       "${GPU_QUEUE_SIZE:-300}"
