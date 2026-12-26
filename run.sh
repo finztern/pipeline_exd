@@ -35,13 +35,20 @@ fi
 # второй GPU-переводчик (например на RTX 3050): TRANSLATOR2=true в .env
 T2=""
 if [ -f .env ]; then
-  T2=$(grep -E '^TRANSLATOR2=' .env | tail -1 | cut -d= -f2- | tr -d '[:space:]')
+  T2=$(grep -E '^TRANSLATOR2=' .env | tail -1 | cut -d= -f2- | tr -d '[:space:]') || true
 fi
 if [ "$T2" = "true" ]; then
   profiles="${profiles:+$profiles,}translator2"
 fi
 
 export BPIPE_URLS="$urls"
+# профили из .env (например local-vpn) не затираем, а дополняем вычисленными
+if [ -f .env ]; then
+  EP=$(grep -E '^COMPOSE_PROFILES=' .env | tail -1 | cut -d= -f2- | tr -d '[:space:]') || true
+  if [ -n "${EP:-}" ]; then
+    profiles="$EP${profiles:+,$profiles}"
+  fi
+fi
 export COMPOSE_PROFILES="$profiles"
 
 echo "[run.sh] BPIPE_REPLICAS=$N -> COMPOSE_PROFILES=${COMPOSE_PROFILES:-<none>} BPIPE_URLS=$BPIPE_URLS"
